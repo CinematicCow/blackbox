@@ -206,8 +206,14 @@ test "grpc health dispatch model and real-handler SUT refinement" {
 }
 
 test "http health sequence survives unknown path" {
-    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
-        let client = NodeHealth.Client { base: "http://local" }
+    provide {
+        PeerRegistryLive,
+        NodeApiLive,
+        NodeApi.App,
+        http.Call.Loopback,
+        std.sys.Clock.Fixed,
+    } {
+        let client = NodeApi.Client { base: "http://local" }
         assert client.health()? == HealthResponse { status: "ok" }
         let miss = http.call(http.Method.Get, "/nope-1")
         assert miss.status != 200u16
@@ -306,10 +312,16 @@ test "peer table skew and reannounce after expiry" {
 }
 
 test "peer registry and http peers endpoint over loopback" {
-    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
+    provide {
+        PeerRegistryLive,
+        NodeApiLive,
+        NodeApi.App,
+        http.Call.Loopback,
+        std.sys.Clock.Fixed,
+    } {
         let rec = PeerRecord { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1", seen_ms: 0u64 }
         PeerRegistry.announce(rec)
-        let client = NodeHealth.Client { base: "http://local" }
+        let client = NodeApi.Client { base: "http://local" }
         let expected: Vec<PeerView> = [PeerView { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1" }]
         assert client.peers()? == expected
     }
@@ -481,4 +493,190 @@ test "peer discovery presence model and real-table SUT refinement" {
             }
         },
     )
+}
+
+priv fn is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for c: u32 in s.chars() {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+test "task sha256 matches known vectors" {
+    let empty = execute_task(TaskRequest { task_id: "k1", kind: "sha256", payload: "" })
+    assert empty.task_id == "k1"
+    assert empty.status == "done"
+    assert empty.error == ""
+    assert empty.output == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = execute_task(TaskRequest { task_id: "k2", kind: "sha256", payload: "abc" })
+    assert abc.task_id == "k2"
+    assert abc.status == "done"
+    assert abc.error == ""
+    assert abc.output == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "task reverse is an involution over ascii" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let s = t.ascii(24u64)
+        let first = execute_task(TaskRequest { task_id: "p", kind: "reverse", payload: s.clone() })
+        let second = execute_task(TaskRequest {
+            task_id: "p",
+            kind: "reverse",
+            payload: first.output.clone(),
+        })
+        first.status == "done" && second.status == "done" && second.output == s
+    }
+}
+
+test "task reverse keeps multibyte utf8 intact" {
+    let rev = execute_task(TaskRequest { task_id: "r1", kind: "reverse", payload: "héllo🙂" })
+    assert rev.status == "done"
+    assert rev.output == "🙂olléh"
+}
+
+test "task hash outputs are lowercase 64-hex and distinct" {
+    verify.property(seed: 25, trials: 100) { mut t =>
+        let payload = t.ascii(16u64)
+        let sha = execute_task(TaskRequest {
+            task_id: "p",
+            kind: "sha256",
+            payload: payload.clone(),
+        })
+        let blake = execute_task(TaskRequest { task_id: "p", kind: "blake3", payload })
+        let sha_ok = is_lower_hex64(sha.output)
+        let blake_ok = is_lower_hex64(blake.output)
+        sha_ok && blake_ok && sha.output != blake.output
+    }
+}
+
+test "task count stats exact cases" {
+    let empty = execute_task(TaskRequest { task_id: "c0", kind: "count", payload: "" })
+    assert empty.status == "done"
+    assert empty.output == "chars=0 words=0 lines=0"
+    let hello = execute_task(TaskRequest { task_id: "c1", kind: "count", payload: "hello swarm" })
+    assert hello.status == "done"
+    assert hello.output == "chars=11 words=2 lines=1"
+    let trailing = execute_task(TaskRequest { task_id: "c2", kind: "count", payload: "a\nb\n" })
+    assert trailing.status == "done"
+    assert trailing.output == "chars=4 words=2 lines=2"
+    let gaps = execute_task(TaskRequest { task_id: "c3", kind: "count", payload: "a  b" })
+    assert gaps.status == "done"
+    assert gaps.output == "chars=4 words=2 lines=1"
+}
+
+test "task sum handles signs, malformed pieces, and overflow" {
+    let ok = execute_task(TaskRequest { task_id: "s1", kind: "sum", payload: "1,2,3" })
+    assert ok.status == "done"
+    assert ok.output == "6"
+    assert ok.error == ""
+    let signs = execute_task(TaskRequest { task_id: "s2", kind: "sum", payload: "-5,5" })
+    assert signs.status == "done"
+    assert signs.output == "0"
+    let empty = execute_task(TaskRequest { task_id: "s3", kind: "sum", payload: "" })
+    assert empty.status == "error"
+    assert empty.output == ""
+    assert empty.error == "bad integer"
+    let bad = execute_task(TaskRequest { task_id: "s4", kind: "sum", payload: "1,x" })
+    assert bad.status == "error"
+    assert bad.output == ""
+    assert bad.error == "bad integer"
+    let max_i64 = "9223372036854775807,1"
+    let over = execute_task(TaskRequest { task_id: "s5", kind: "sum", payload: max_i64 })
+    assert over.status == "error"
+    assert over.output == ""
+    assert over.error == "overflow"
+}
+
+test "task rejects unknown kinds and oversized payloads" {
+    let unknown = execute_task(TaskRequest { task_id: "u1", kind: "nope", payload: "x" })
+    assert unknown.status == "error"
+    assert unknown.output == ""
+    assert unknown.error == "unknown kind: nope"
+    let big_payload = std.text.repeat("a", 65537u64)
+    assert big_payload.len() == 65537u64
+    let big = execute_task(TaskRequest { task_id: "u2", kind: "sha256", payload: big_payload })
+    assert big.status == "error"
+    assert big.output == ""
+    assert big.error == "payload too large"
+    let at_cap_payload = std.text.repeat("a", 65536u64)
+    let at_cap = execute_task(TaskRequest { task_id: "u3", kind: "count", payload: at_cap_payload })
+    assert at_cap.status == "done"
+    assert at_cap.output == "chars=65536 words=1 lines=1"
+}
+
+test "pick peer is deterministic and stays inside the peer set" {
+    verify.property(seed: 23, trials: 200) { mut t =>
+        let n = t.pick(5u64)
+        let peers: Vec<PeerView> = []
+        for i in 0..n {
+            peers.push(PeerView {
+                node_id: "node-${i}",
+                http_port: 18080u16 + i.to_u16(),
+                grpc_port: 19090u16 + i.to_u16(),
+                ip: "127.0.0.1",
+            })
+        }
+        let task_id = t.ascii(8u64)
+        let first = pick_peer_for_task(peers, task_id)
+        let second = pick_peer_for_task(peers, task_id)
+        let deterministic = first == second
+        let in_set: bool = match first {
+            .None => n == 0u64,
+            .Some(p) => {
+                let match_index = peers.find_index(|q: PeerView| q.node_id == p.node_id)
+                match_index.is_some()
+            },
+        }
+        deterministic && in_set
+    }
+}
+
+test "pick peer spreads distinct task ids across peers" {
+    let peers: Vec<PeerView> = [
+        PeerView { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16, ip: "127.0.0.1" },
+        PeerView { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1" },
+    ]
+    let first = pick_peer_for_task(peers, "job-1")
+    let second = pick_peer_for_task(peers, "job-2")
+    assert first is .Some(_)
+    assert second is .Some(_)
+    let first_node = match first {
+        .Some(p) => p.node_id,
+        .None => "",
+    }
+    let second_node = match second {
+        .Some(p) => p.node_id,
+        .None => "",
+    }
+    assert first_node == "node-b"
+    assert second_node == "node-a"
+    assert first_node != second_node
+}
+
+test "http tasks endpoint dispatches over loopback" {
+    provide {
+        PeerRegistryLive,
+        NodeApiLive,
+        NodeApi.App,
+        http.Call.Loopback,
+        std.sys.Clock.Fixed,
+    } {
+        let client = NodeApi.Client { base: "http://local" }
+        let ok = client.execute(TaskRequest { task_id: "t1", kind: "sha256", payload: "abc" })?
+        assert ok.task_id == "t1"
+        assert ok.status == "done"
+        assert ok.output == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert ok.error == ""
+        let bad = client.execute(TaskRequest { task_id: "t2", kind: "nope", payload: "x" })?
+        assert bad.task_id == "t2"
+        assert bad.status == "error"
+        assert bad.output == ""
+        assert bad.error == "unknown kind: nope"
+    }
 }
