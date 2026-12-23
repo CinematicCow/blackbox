@@ -9,6 +9,7 @@ pub struct PeerAnnounce {
     pub node_id: str,
     pub http_port: u16,
     pub grpc_port: u16,
+    pub ip: str,
 }
 
 /// A node id is 1..=32 bytes of `[A-Za-z0-9-]`.
@@ -29,7 +30,13 @@ pub fn valid_node_id(s: str) -> bool {
 }
 
 pub fn encode_announce(a: PeerAnnounce) -> str {
-    "blackbox/1 ${a.node_id} ${a.http_port} ${a.grpc_port}"
+    "blackbox/1 ${a.node_id} ${a.http_port} ${a.grpc_port} ${a.ip}"
+}
+
+/// Canonical dotted-quad IPv4: parses and round-trips to the exact input text.
+priv fn valid_ip(s: str) -> bool {
+    let parsed = try { std.sys.Ipv4Addr.parse(s)? } catch { std.Malformed { .. } => return false }
+    parsed.text() == s
 }
 
 priv fn decode_port(s: str) -> Option<u16> {
@@ -46,7 +53,7 @@ pub fn decode_announce(s: str) -> Option<PeerAnnounce> {
         return .None
     }
     let parts = s.split(" ")
-    if parts.len() != 4u64 {
+    if parts.len() != 5u64 {
         return .None
     }
     let .Some(p0) = parts.get_view(0u64) else { return .None }
@@ -59,12 +66,17 @@ pub fn decode_announce(s: str) -> Option<PeerAnnounce> {
     }
     let .Some(p2) = parts.get_view(2u64) else { return .None }
     let .Some(p3) = parts.get_view(3u64) else { return .None }
+    let .Some(p4) = parts.get_view(4u64) else { return .None }
+    if !valid_ip(p4) {
+        return .None
+    }
     let .Some(http_port) = decode_port(p2) else { return .None }
     let .Some(grpc_port) = decode_port(p3) else { return .None }
     .Some(PeerAnnounce {
         node_id: p1.to_owned(),
         http_port,
         grpc_port,
+        ip: p4.to_owned(),
     })
 }
 
@@ -73,6 +85,7 @@ pub struct PeerRecord {
     pub node_id: str,
     pub http_port: u16,
     pub grpc_port: u16,
+    pub ip: str,
     pub seen_ms: u64,
 }
 
@@ -81,13 +94,36 @@ pub struct PeerView {
     pub node_id: str,
     pub http_port: u16,
     pub grpc_port: u16,
+    pub ip: str,
 }
 
 pub fn upsert_peer(mut table: Vec<PeerRecord>, move rec: PeerRecord) {
     let found: Option<u64> = table.find_index(|p: PeerRecord| p.node_id == rec.node_id)
     match found {
         .Some(i) => {
-            table.set(i, move rec) ?? ()
+            let keep_ip: Option<str> = match table.get_view(i) {
+                .Some(prev) => if rec.ip == "127.0.0.1" && prev.ip != "127.0.0.1" {
+                    .Some(prev.ip.clone())
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            match keep_ip {
+                .Some(ip) => {
+                    let fixed = PeerRecord {
+                        node_id: rec.node_id,
+                        http_port: rec.http_port,
+                        grpc_port: rec.grpc_port,
+                        ip,
+                        seen_ms: rec.seen_ms,
+                    }
+                    table.set(i, move fixed) ?? ()
+                },
+                .None => {
+                    table.set(i, move rec) ?? ()
+                },
+            }
         },
         .None => {
             table.push(move rec)
@@ -108,6 +144,7 @@ pub fn live_peers(table: Vec<PeerRecord>, now_ms: u64) -> Vec<PeerView> {
                 node_id: rec.node_id.clone(),
                 http_port: rec.http_port,
                 grpc_port: rec.grpc_port,
+                ip: rec.ip.clone(),
             })
         }
     }
@@ -124,6 +161,7 @@ pub fn ingest_announcement(mut table: Vec<PeerRecord>, text: str, own_id: str, n
         node_id: a.node_id,
         http_port: a.http_port,
         grpc_port: a.grpc_port,
+        ip: a.ip,
         seen_ms: now_ms,
     }
     upsert_peer(mut table, move rec)

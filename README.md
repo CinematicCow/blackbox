@@ -53,29 +53,44 @@ beside the HTTP/gRPC servers.
 
 ```sh
 curl http://127.0.0.1:8080/peers
-# [{"node_id":"node-b","http_port":18081,"grpc_port":19091}]
+# [{"node_id":"node-b","http_port":18081,"grpc_port":19091,"ip":"127.0.0.1"}]
 ```
 
 `GET /health` remains `{"status":"ok"}`.
 
 ### Discovery
 
-Each node sends `blackbox/1 <node_id> <http_port> <grpc_port>` every 2s
-(`ANNOUNCE_MS = 2000`) over UDP to the multicast group `239.42.0.1` on
-the beacon port and to unicast loopback `127.0.0.1:<beacon_port>`.
-Receivers bind the beacon port, join the multicast group (falling back
+Each node sends `blackbox/1 <node_id> <http_port> <grpc_port> <ip>` every
+2s (`ANNOUNCE_MS = 2000`) over UDP to the multicast group `239.42.0.1` on
+the beacon port and to unicast loopback `127.0.0.1:<beacon_port>`. This is
+a 5-token wire format, a breaking change from earlier Phase 2 builds
+(4-token datagrams now decode to `.None` and are dropped). The `<ip>`
+token must be a canonical dotted-quad IPv4 literal (no leading zeros).
+Receivers bind the beacon port, join the multicast group (falling
 silently to loopback-only if the join fails), decode and self-filter
 announcements, and update a shared peer table (last-seen timestamp per
-node id). `/peers` returns records whose last-seen is within 6s
+node id). Each record's `ip` is the datagram source address reported by
+`recv_from`, not the announced token; the sender's `<ip>` token only
+keeps the wire format valid (`BLACKBOX_BIND_ANY=1` nodes advertise their
+first non-loopback interface address, loopback nodes `127.0.0.1`). A
+loopback-source update never overwrites an already recorded non-loopback
+IP for the same peer (so a same-host loopback beacon cannot hide the
+routable address), while ports and last-seen still update.
+`/peers` returns records whose last-seen is within 6s
 (`PEER_TTL_MS = 6000`, inclusive; clock skew where `seen >= now` counts as
-live), sorted ascending by `node_id`.
+live), sorted ascending by `node_id`; each `PeerView` includes `ip`. A
+recorded `ip` is reachable only when the receiver can route to it — set
+`BLACKBOX_BIND_ANY=1` on the serving node; loopback nodes announce and
+report `127.0.0.1`.
 
 ### Limitations
 
 - LAN-local discovery only: IPv4 multicast with the OS default interface
   and TTL; no mDNS, no NAT traversal, no cross-subnet routing.
 - HTTP/gRPC bind to loopback unless `BLACKBOX_BIND_ANY=1`; a remote node
-  cannot fetch `/peers` over the network without that.
+  cannot reach `/peers` (or the IP in a loopback peer record) without
+  that. Discovery records carry the source IP seen by the receiver and
+  are reachable only when the peer serves on a routable address.
 - The beacon socket sets `SO_REUSEADDR`/`SO_REUSEPORT` via `std.os`
   (`std.os.Libc`), so `package.blood` declares `ffi: Ffi { symbols: [] }`.
 - Node ids are opaque strings limited to `[A-Za-z0-9-]`, 1–32 bytes.
