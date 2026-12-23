@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a bug in Black Box behavior (keep it short; giant AI summaries may be closed)
+title: "bug: "
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of git rev-parse --short HEAD
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: e.g. macOS 15 arm64, blood 0.0.19
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest commands + env that show the bug.
+      placeholder: |
+        BLACKBOX_...=... ./blackbox ...
+        curl ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs actual
+      placeholder: |
+        Expected:
+        Actual (full output):
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Wrong result
+        - Crash or trap
+        - Hang
+        - Regression
+        - Other

@@ -1,0 +1,36 @@
+name: Task
+description: One sub-issue of a phase, delivered as small PR batches
+title: "feat: "
+labels: [task]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+      description: The change in one short paragraph. Name the files.
+    validations:
+      required: true
+
+  - type: textarea
+    id: batches
+    attributes:
+      label: Batches
+      description: Planned commits, angular, <=30 chars, no body. One per line. Each batch must build and test green alone.
+
+  - type: checkboxes
+    id: done
+    attributes:
+      label: Done when
+      options:
+        - label: blood test green; blood check ok; blood lint 0 findings
+        - label: Tiger Style — bounded loops, every error path tested, functions <=70 lines, lines <=100 cols
+        - label: KISS/DRY — no new deps, no abstraction without real duplication
+        - label: Live proof attached if behavior-facing
+    validations:
+      required: true
+
+  - type: textarea
+    id: verify
+    attributes:
+      label: Verification
+      description: Exact commands and expected output.
