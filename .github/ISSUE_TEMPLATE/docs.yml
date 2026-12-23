@@ -1,0 +1,28 @@
+name: Documentation
+description: Missing, wrong, or unclear documentation
+title: "docs: "
+labels: [documentation]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: "File and section, or a new page name."
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong, missing, or misleading today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed change
+      description: Outline or exact replacement text. Every command shown must be tested verbatim before merge.
+    validations:
+      required: true
