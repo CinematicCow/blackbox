@@ -11,6 +11,7 @@ pub struct NodeConfig {
     pub grpc_port: u16,
     pub beacon_port: u16,
     pub bind_any: bool,
+    pub mode: str,
 }
 
 priv fn env_port(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -41,12 +42,17 @@ pub fn node_config() -> NodeConfig needs { std.sys.Env, std.sys.Random } fails {
         .Some(v) => v == "1",
         .None => false,
     }
+    let mode: str = match std.sys.Env.var("BLACKBOX_MODE") {
+        .Some(v) => v,
+        .None => "node",
+    }
     NodeConfig {
         node_id,
         http_port: env_port("BLACKBOX_HTTP_PORT", HTTP_PORT.to_u64()).to_u16(),
         grpc_port: env_port("BLACKBOX_GRPC_PORT", GRPC_PORT.to_u64()).to_u16(),
         beacon_port: env_port("BLACKBOX_BEACON_PORT", BEACON_PORT.to_u64()).to_u16(),
         bind_any,
+        mode,
     }
 }
 
@@ -56,17 +62,23 @@ pub struct HealthResponse {
 }
 
 @derive(http.Api)
-pub service NodeHealth {
+pub service NodeApi {
     @http.get(path: "/health")
     fn health() -> HealthResponse
     @http.get(path: "/peers")
     fn peers() -> Vec<PeerView>
+    @http.post(path: "/tasks", status: 200)
+    @http.body(task)
+    fn execute(task: TaskRequest) -> TaskResult
 }
 
-pub layer NodeHealthLive: NodeHealth needs { PeerRegistry, std.sys.Clock } {
+pub layer NodeApiLive: NodeApi needs { PeerRegistry, std.sys.Clock } {
     fn health() -> HealthResponse { HealthResponse { status: "ok" } }
     fn peers() -> Vec<PeerView> {
         PeerRegistry.peers(std.sys.Clock.now() / 1000000u64)
+    }
+    fn execute(task: TaskRequest) -> TaskResult {
+        execute_task(task)
     }
 }
 
@@ -191,32 +203,182 @@ priv fn receive_loop(node_id: str, beacon_port: u16) needs { std.sys.Net, std.sy
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+priv fn discovery_secs() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BLACKBOX_DISCOVER_SECS") {
+        .Some(v) => {
+            // Parse failure maps to 0, which fails the range check and uses 4.
+            let n: u64 = std.num.parse_u64(v) ?? 0u64
+            if n >= 1u64 && n <= 30u64 { n } else { 4u64 }
+        },
+        .None => 4u64,
+    }
+}
+
+/// Coordinator CLI: `blackbox <kind> [payload words...]`; no args use sha256 of "hello swarm".
+priv fn coordinator_payload() -> (str, str) needs { std.sys.Env } {
+    let kind = std.sys.Env.arg(0u64) ?? "sha256"
+    let parts: Vec<str> = []
+    loop (i: u64 = 1u64) {
+        match std.sys.Env.arg(i) {
+            .Some(v) => {
+                parts.push(v)
+                continue(i + 1u64)
+            },
+            .None => break,
+        }
+    }
+    let payload = if parts.is_empty() {
+        "hello swarm"
+    } else {
+        std.text.join(parts, " ")
+    }
+    (kind, payload)
+}
+
+/// Polls peer discovery until one live peer appears or `deadline_ms` elapses.
+priv fn wait_for_peers(deadline_ms: u64) -> Option<Vec<PeerView>>
+    needs { std.sys.Clock, PeerRegistry, std.tasks.Tasks } {
+    let start_ns = std.sys.Clock.now()
+    let result: Option<Vec<PeerView>> = loop {
+        let now_ns = std.sys.Clock.now()
+        let peers = PeerRegistry.peers(now_ns / 1000000u64)
+        if !peers.is_empty() {
+            break .Some(peers)
+        }
+        let elapsed_ms = (now_ns - start_ns) / 1000000u64
+        if elapsed_ms >= deadline_ms {
+            break .None
+        }
+        let slept: bool = try {
+            // Poll every 250 ms so announcements are seen without busy spinning.
+            std.tasks.sleep(std.time.millis(250))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept {
+            break .None
+        }
+    }
+    result
+}
+
+priv fn coordinator_dispatch(kind: str, payload: str, deadline_ms: u64) -> u8
+    needs { std.sys.Clock, std.tasks.Tasks, PeerRegistry, std.sys.Stdio, http.Call } {
+    let task_id = "job-1"
+    let .Some(peers) = wait_for_peers(deadline_ms) else {
+        std.sys.Stdio.eprintln("blackbox: no peers discovered")
+        return 1u8
+    }
+    let maybe_peer = pick_peer_for_task(peers, task_id)
+    let .Some(peer) = maybe_peer else {
+        // wait_for_peers returned non-empty peers, so this guards an invariant break.
+        std.sys.Stdio.eprintln("blackbox: no peers discovered")
+        return 1u8
+    }
+    let base = "http://${peer.ip}:${peer.http_port}"
+    let req = TaskRequest {
+        task_id: task_id.clone(),
+        kind: kind.clone(),
+        payload: payload.clone(),
+    }
+    let result_opt: Option<TaskResult> = try {
+        .Some(NodeApi.Client { base }.execute(req)?)
+    } catch {
+        http.ClientError.Request { .. } => .None,
+        http.ClientError.Response { .. } => .None,
+    }
+    let .Some(result) = result_opt else {
+        std.sys.Stdio.eprintln("blackbox: dispatch to ${peer.node_id} failed")
+        return 1u8
+    }
+    let place = "${peer.ip}:${peer.http_port}"
+    let head = "blackbox: task ${result.task_id} via ${peer.node_id}"
+    let tail = " (${place}): ${result.status} output=${result.output}"
+    let err = " error=${result.error}"
+    std.sys.Stdio.eprintln("${head}${tail}${err}")
+    if result.status == "done" { 0u8 } else { 1u8 }
+}
+
+priv fn coordinator_main(cfg: NodeConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, PeerRegistry, std.os.Libc,
+            std.sys.Stdio, std.sys.Env, http.Call } {
+    let (kind, payload) = coordinator_payload()
+    let deadline_ms = discovery_secs() * 1000u64
+    scope {
+        let receiver = fork {
+            // The beacon receiver stops on scope cancellation; bind failures only
+            // disable discovery, so report and end the task instead of aborting.
+            let _ = try { receive_loop(cfg.node_id, cfg.beacon_port)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("blackbox: beacon receiver failed")
+                },
+                std.os.Errno { .. } => {
+                    std.sys.Stdio.eprintln("blackbox: beacon receiver failed")
+                },
+            }
+        }
+        defer std.tasks.Task.cancel(move receiver)
+        coordinator_dispatch(kind, payload, deadline_ms)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    // The default client policy refuses plain HTTP and private IPs; allow both for
+    // LAN peer dispatch only (trusted networks, no auth).
+    let http_cfg = http.ClientReactorConfig.default().with_allow_http(true)
+    let client_cfg = http_cfg.with_allow_private_ips(true)
     provide {
         std.sys.Host,
         std.os.Libc,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        NodeHealthLive,
-        NodeHealth.App,
+        NodeApiLive,
+        NodeApi.App,
         PeerRegistryLive,
+        http.DnsLookup,
+        http.Client.Reactor(client_cfg),
+        http.Call.FromClient,
     } {
         let cfg = node_config()?
-        let mode = if cfg.bind_any { "0.0.0.0" } else { "127.0.0.1" }
-        std.sys.Stdio.eprintln("blackbox: node ${cfg.node_id} http ${mode}:${cfg.http_port} grpc ${mode}:${cfg.grpc_port} beacon udp:${cfg.beacon_port}")
-        let grpc_addr: u32 = if cfg.bind_any { http.ANY_ADDR } else { http.LOOPBACK }
-        let ann_ip = announce_ip(cfg.bind_any)
-        let _ = all {
-            serve_http(cfg.http_port, cfg.bind_any)?,
-            grpc.serve_unary_reactor<GrpcHealthHandler>(grpc_addr, cfg.grpc_port, 1, |_id: u64| -> GrpcHealthHandler { GrpcHealthHandler {} })?,
-            announce_loop(cfg.node_id, cfg.http_port, cfg.grpc_port, ann_ip, cfg.beacon_port)?,
-            receive_loop(cfg.node_id, cfg.beacon_port)?,
+        if cfg.mode == "coordinator" {
+            coordinator_main(cfg)
+        } else if cfg.mode == "node" {
+            let mode = if cfg.bind_any { "0.0.0.0" } else { "127.0.0.1" }
+            let listen = "${mode}:${cfg.http_port}"
+            let grpc_ep = "${mode}:${cfg.grpc_port}"
+            let head = "blackbox: node ${cfg.node_id} http ${listen}"
+            let tail = " grpc ${grpc_ep} beacon udp:${cfg.beacon_port} tasks POST /tasks"
+            std.sys.Stdio.eprintln("${head}${tail}")
+            let grpc_addr: u32 = if cfg.bind_any { http.ANY_ADDR } else { http.LOOPBACK }
+            let ann_ip = announce_ip(cfg.bind_any)
+            let _ = all {
+                serve_http(cfg.http_port, cfg.bind_any)?,
+                grpc.serve_unary_reactor<GrpcHealthHandler>(
+                    grpc_addr,
+                    cfg.grpc_port,
+                    1,
+                    |_id: u64| -> GrpcHealthHandler { GrpcHealthHandler {} },
+                )?,
+                announce_loop(cfg.node_id, cfg.http_port, cfg.grpc_port, ann_ip, cfg.beacon_port)?,
+                receive_loop(cfg.node_id, cfg.beacon_port)?,
+            }
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("blackbox: unknown BLACKBOX_MODE '${cfg.mode}' (want node or coordinator)")
+            1u8
         }
     }
 }
 
 test "http health endpoint over loopback" {
-    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
-        let client = NodeHealth.Client { base: "http://local" }
+    provide {
+        PeerRegistryLive,
+        NodeApiLive,
+        NodeApi.App,
+        http.Call.Loopback,
+        std.sys.Clock.Fixed,
+    } {
+        let client = NodeApi.Client { base: "http://local" }
         assert client.health()? == HealthResponse { status: "ok" }
     }
 }
