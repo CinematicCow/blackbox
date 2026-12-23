@@ -369,6 +369,72 @@ test "peer table skew and reannounce after expiry" {
     assert kept[0].http_port == 18084u16
 }
 
+test "prune expired peers keeps live and skew rows" {
+    let table: Vec<PeerRecord> = [
+        PeerRecord {
+            node_id: "node-old",
+            http_port: 18080u16,
+            grpc_port: 19090u16,
+            ip: "127.0.0.1",
+            seen_ms: 1000u64,
+        },
+        PeerRecord {
+            node_id: "node-live",
+            http_port: 18081u16,
+            grpc_port: 19091u16,
+            ip: "127.0.0.1",
+            seen_ms: 9000u64,
+        },
+        PeerRecord {
+            node_id: "node-skew",
+            http_port: 18082u16,
+            grpc_port: 19092u16,
+            ip: "127.0.0.1",
+            seen_ms: 12000u64,
+        },
+    ]
+    prune_expired(mut table, 10000u64)
+    assert table.len() == 2u64
+    assert table[0].node_id == "node-live"
+    assert table[1].node_id == "node-skew"
+    let live = live_peers(table, 10000u64)
+    assert live.len() == 2u64
+    assert live[0].node_id == "node-live"
+    assert live[1].node_id == "node-skew"
+    prune_expired(mut table, 99999u64)
+    assert table.len() == 0u64
+}
+
+test "peer registry evicts expired peers" {
+    provide { PeerRegistryLive } {
+        let first = PeerRecord {
+            node_id: "node-x",
+            http_port: 18080u16,
+            grpc_port: 19090u16,
+            ip: "127.0.0.1",
+            seen_ms: 0u64,
+        }
+        PeerRegistry.announce(first)
+        let at_2000 = PeerRegistry.peers(2000u64)
+        assert at_2000.len() == 1u64
+        assert at_2000[0].node_id == "node-x"
+        let at_7000 = PeerRegistry.peers(7000u64)
+        assert at_7000.len() == 0u64
+        let second = PeerRecord {
+            node_id: "node-x",
+            http_port: 18081u16,
+            grpc_port: 19091u16,
+            ip: "127.0.0.1",
+            seen_ms: 7000u64,
+        }
+        PeerRegistry.announce(second)
+        let back = PeerRegistry.peers(7000u64)
+        assert back.len() == 1u64
+        assert back[0].node_id == "node-x"
+        assert back[0].http_port == 18081u16
+    }
+}
+
 test "peer registry and http peers endpoint over loopback" {
     provide {
         PeerRegistryLive,
