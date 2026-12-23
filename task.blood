@@ -1,0 +1,178 @@
+/// Phase 3 task dispatch core: request/result shapes, pure ops, and deterministic peer pick.
+namespace blackbox
+
+pub const MAX_PAYLOAD: u64 = 65536
+
+@derive(std.Json, Eq, Show)
+pub struct TaskRequest {
+    pub task_id: str,
+    pub kind: str,
+    pub payload: str,
+}
+
+/// `status` is `"done"` with `output` set, or `"error"` with `error` set.
+@derive(std.Json, Eq, Show)
+pub struct TaskResult {
+    pub task_id: str,
+    pub status: str,
+    pub output: str,
+    pub error: str,
+}
+
+priv fn done_result(task_id: str, output: str) -> TaskResult {
+    TaskResult {
+        task_id: task_id.clone(),
+        status: "done",
+        output: output.clone(),
+        error: "",
+    }
+}
+
+priv fn error_result(task_id: str, err: str) -> TaskResult {
+    TaskResult {
+        task_id: task_id.clone(),
+        status: "error",
+        output: "",
+        error: err.clone(),
+    }
+}
+
+/// Lowercase hex for every byte of `data` in order, two digits per byte.
+priv fn hex_of(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in data {
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    // Safe fallback: push_hex only emits ASCII hex digits.
+    out.to_str() ?? ""
+}
+
+/// Appends one Unicode scalar as UTF-8 bytes.
+priv fn push_utf8_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte(0xC0u8 | (cp >> 6u32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte(0xE0u8 | (cp >> 12u32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else {
+        out.push_byte(0xF0u8 | (cp >> 18u32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    }
+}
+
+/// Reverses Unicode scalars, not bytes, so multi-byte input stays valid UTF-8.
+priv fn reverse_text(s: str) -> str {
+    let cps: Vec<u32> = []
+    for c: u32 in s.chars() {
+        cps.push(c)
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = cps.len()
+    for i in 0..n {
+        // `n - 1 - i` is in bounds by the loop range; the None arm is defensive.
+        match cps.get_cloned(n - 1u64 - i) {
+            .Some(cp) => push_utf8_char(mut out, cp),
+            .None => {},
+        }
+    }
+    // Safe fallback: every emitted scalar is a valid Unicode scalar encoded as UTF-8.
+    out.to_str() ?? ""
+}
+
+/// Whitespace-separated word, character, and line counts in one pass.
+priv fn count_text(s: str) -> str {
+    let chars: u64 = 0
+    let words: u64 = 0
+    let lines: u64 = 0
+    let in_word: bool = false
+    let last_is_newline: bool = false
+    let any: bool = false
+    for c: u32 in s.chars() {
+        chars += 1
+        any = true
+        last_is_newline = c == '\n'
+        if c == '\n' {
+            lines += 1
+        }
+        let is_space = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+        if is_space {
+            in_word = false
+        } else if !in_word {
+            words += 1
+            in_word = true
+        }
+    }
+    if any && !last_is_newline {
+        lines += 1
+    }
+    "chars=${chars} words=${words} lines=${lines}"
+}
+
+/// Sums comma-separated signed 64-bit decimals; empty pieces are malformed.
+priv fn execute_sum(task_id: str, payload: str) -> TaskResult {
+    if payload.is_empty() {
+        return error_result(task_id, "bad integer")
+    }
+    let parts = payload.split(",")
+    let total: i64 = 0
+    for p in parts {
+        let parsed: Option<i64> = try {
+            .Some(std.num.parse_i64(p)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(n) = parsed else {
+            return error_result(task_id, "bad integer")
+        }
+        let added: Option<i64> = try {
+            .Some(total.checked_add(n)?)
+        } catch {
+            std.Overflow { .. } => .None,
+        }
+        let .Some(next) = added else {
+            return error_result(task_id, "overflow")
+        }
+        total = next
+    }
+    done_result(task_id, "${total}")
+}
+
+/// Runs one allowlisted op; unknown kinds and oversized payloads are typed errors.
+pub fn execute_task(task: TaskRequest) -> TaskResult {
+    if task.payload.len() > MAX_PAYLOAD {
+        return error_result(task.task_id, "payload too large")
+    }
+    match task.kind {
+        "sha256" => {
+            let digest = std.crypto.sha256(std.bytes.of_str(task.payload))
+            done_result(task.task_id, hex_of(digest))
+        },
+        "blake3" => {
+            let digest = std.hash.blake3(std.bytes.of_str(task.payload))
+            done_result(task.task_id, hex_of(digest))
+        },
+        "reverse" => done_result(task.task_id, reverse_text(task.payload)),
+        "count" => done_result(task.task_id, count_text(task.payload)),
+        "sum" => execute_sum(task.task_id, task.payload),
+        _ => error_result(task.task_id, "unknown kind: ${task.kind}"),
+    }
+}
+
+/// Picks a peer by `task_id` byte sum modulo peer count; empty list yields None.
+pub fn pick_peer_for_task(peers: Vec<PeerView>, task_id: str) -> Option<PeerView> {
+    let n = peers.len()
+    if n == 0u64 {
+        return .None
+    }
+    let sum: u64 = 0
+    for b in std.bytes.of_str(task_id) {
+        sum += b.to_u64()
+    }
+    peers.get_cloned(sum % n)
+}
