@@ -131,15 +131,35 @@ pub fn upsert_peer(mut table: Vec<PeerRecord>, move rec: PeerRecord) {
     }
 }
 
+priv fn is_live(rec: PeerRecord, now_ms: u64) -> bool {
+    if rec.seen_ms >= now_ms {
+        true
+    } else {
+        now_ms - rec.seen_ms <= PEER_TTL_MS
+    }
+}
+
+/// Bounds the registry to peers seen within TTL (keeps skew rows where `seen >= now`).
+pub fn prune_expired(mut table: Vec<PeerRecord>, now_ms: u64) {
+    let kept: Vec<PeerRecord> = Vec.new()
+    for rec in table {
+        if is_live(rec, now_ms) {
+            kept.push(PeerRecord {
+                node_id: rec.node_id.clone(),
+                http_port: rec.http_port,
+                grpc_port: rec.grpc_port,
+                ip: rec.ip.clone(),
+                seen_ms: rec.seen_ms,
+            })
+        }
+    }
+    table = kept
+}
+
 pub fn live_peers(table: Vec<PeerRecord>, now_ms: u64) -> Vec<PeerView> {
     let out: Vec<PeerView> = Vec.new()
     for rec in table {
-        let live: bool = if rec.seen_ms >= now_ms {
-            true
-        } else {
-            now_ms - rec.seen_ms <= PEER_TTL_MS
-        }
-        if live {
+        if is_live(rec, now_ms) {
             out.push(PeerView {
                 node_id: rec.node_id.clone(),
                 http_port: rec.http_port,
@@ -183,8 +203,10 @@ pub layer PeerRegistryLive: PeerRegistry {
     let table: std.sync.Shared<std.sync.Mutex<Vec<PeerRecord>>> =
         std.sync.Shared.new_mutex<Vec<PeerRecord>>([])
     fn announce(rec: PeerRecord) {
+        let seen_ms = rec.seen_ms
         let owned = rec.clone()
         std.sync.Shared.with_mutex<Vec<PeerRecord>, ()>(table, |mut t: Vec<PeerRecord>| {
+            prune_expired(mut t, seen_ms)
             upsert_peer(mut t, move owned)
         })
     }
@@ -192,6 +214,7 @@ pub layer PeerRegistryLive: PeerRegistry {
         std.sync.Shared.with_mutex<Vec<PeerRecord>, Vec<PeerView>>(
             table,
             |mut t: Vec<PeerRecord>| -> Vec<PeerView> {
+                prune_expired(mut t, now_ms)
                 live_peers(t, now_ms)
             }
         )
