@@ -220,7 +220,8 @@ test "announce encode decode round trips valid announcements" {
         let id = "node-${t.pick(100000u64)}"
         let http_port = t.uint_span(1u64, 65535u64).to_u16()
         let grpc_port = t.uint_span(1u64, 65535u64).to_u16()
-        let a = PeerAnnounce { node_id: id, http_port, grpc_port }
+        let ip = "${t.uint_span(0u64, 255u64)}.${t.uint_span(0u64, 255u64)}.${t.uint_span(0u64, 255u64)}.${t.uint_span(0u64, 255u64)}"
+        let a = PeerAnnounce { node_id: id, http_port, grpc_port, ip }
         decode_announce(encode_announce(a)) == .Some(a)
     }
 }
@@ -237,13 +238,13 @@ test "decode rejects garbage safely" {
 
 test "peer table upsert, self filter, and ttl boundary" {
     let table: Vec<PeerRecord> = []
-    let a = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16 })
+    let a = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16, ip: "127.0.0.1" })
     assert ingest_announcement(mut table, a, "node-me", 1000u64)
     assert table.len() == 1u64
-    let own = encode_announce(PeerAnnounce { node_id: "node-me", http_port: 18080u16, grpc_port: 19090u16 })
+    let own = encode_announce(PeerAnnounce { node_id: "node-me", http_port: 18080u16, grpc_port: 19090u16, ip: "127.0.0.1" })
     assert !ingest_announcement(mut table, own, "node-me", 1000u64)
     assert table.len() == 1u64
-    let a2 = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18081u16, grpc_port: 19090u16 })
+    let a2 = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18081u16, grpc_port: 19090u16, ip: "127.0.0.1" })
     assert ingest_announcement(mut table, a2, "node-me", 2000u64)
     assert table.len() == 1u64
     let at_2000 = live_peers(table, 2000u64)
@@ -256,12 +257,60 @@ test "peer table upsert, self filter, and ttl boundary" {
     assert expired.len() == 0u64
 }
 
+
+test "decode rejects malformed announcements" {
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long.len() == 200u64
+    assert decode_announce(long) == .None
+    assert decode_announce("blackbox/2 node-a 18080 19090 127.0.0.1") == .None
+    assert decode_announce("blackbox/1 node-a 0 19090 127.0.0.1") == .None
+    assert decode_announce("blackbox/1 node-a 65536 19090 127.0.0.1") == .None
+    assert decode_announce("blackbox/1 node-a 99999999999999999999999 19090 127.0.0.1") == .None
+    assert decode_announce("blackbox/1 node-a abc 19090 127.0.0.1") == .None
+    assert decode_announce("blackbox/1 node-a 18080 19090 999.1.1.1") == .None
+    assert decode_announce("blackbox/1 node-a 18080 19090 01.2.3.4") == .None
+    assert decode_announce("blackbox/1 node-a 18080 19090") == .None
+}
+
+test "peer table skew and reannounce after expiry" {
+    let skew: Vec<PeerRecord> = [PeerRecord {
+        node_id: "node-b",
+        http_port: 18081u16,
+        grpc_port: 19091u16,
+        ip: "127.0.0.1",
+        seen_ms: 5000u64,
+    }]
+    let live_skew = live_peers(skew, 4000u64)
+    assert live_skew.len() == 1u64
+    assert live_skew[0].node_id == "node-b"
+    let table: Vec<PeerRecord> = []
+    let first = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16, ip: "127.0.0.1" })
+    assert ingest_announcement(mut table, first, "node-me", 0u64)
+    assert live_peers(table, 7000u64).len() == 0u64
+    let again = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18082u16, grpc_port: 19092u16, ip: "127.0.0.1" })
+    assert ingest_announcement(mut table, again, "node-me", 7000u64)
+    let after = live_peers(table, 7000u64)
+    assert after.len() == 1u64
+    assert after[0].node_id == "node-a"
+    assert after[0].http_port == 18082u16
+    assert after[0].grpc_port == 19092u16
+    let routable: Vec<PeerRecord> = []
+    let lan = encode_announce(PeerAnnounce { node_id: "node-lan", http_port: 18083u16, grpc_port: 19093u16, ip: "192.168.1.5" })
+    assert ingest_announcement(mut routable, lan, "node-me", 1000u64)
+    let loopback = encode_announce(PeerAnnounce { node_id: "node-lan", http_port: 18084u16, grpc_port: 19094u16, ip: "127.0.0.1" })
+    let _ = ingest_announcement(mut routable, loopback, "node-me", 2000u64)
+    let kept = live_peers(routable, 2000u64)
+    assert kept.len() == 1u64
+    assert kept[0].ip == "192.168.1.5"
+    assert kept[0].http_port == 18084u16
+}
+
 test "peer registry and http peers endpoint over loopback" {
     provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
-        let rec = PeerRecord { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, seen_ms: 0u64 }
+        let rec = PeerRecord { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1", seen_ms: 0u64 }
         PeerRegistry.announce(rec)
         let client = NodeHealth.Client { base: "http://local" }
-        let expected: Vec<PeerView> = [PeerView { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16 }]
+        let expected: Vec<PeerView> = [PeerView { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1" }]
         assert client.peers()? == expected
     }
 }
@@ -368,14 +417,14 @@ impl verify.Sut<PeerSut, PeerAction> for PeerSut {
                 if sut.clock_advanced {
                     fail verify.Refused {}
                 }
-                let text = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16 })
+                let text = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16, ip: "127.0.0.1" })
                 let _ = ingest_announcement(mut sut.records, text, "node-me", now)
             },
             PeerAction.AnnounceB => {
                 if sut.clock_advanced {
                     fail verify.Refused {}
                 }
-                let text = encode_announce(PeerAnnounce { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16 })
+                let text = encode_announce(PeerAnnounce { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, ip: "127.0.0.1" })
                 let _ = ingest_announcement(mut sut.records, text, "node-me", now)
             },
             PeerAction.AdvanceClockPastTtl => {
