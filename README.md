@@ -25,8 +25,17 @@ blood test
 blood run
 ```
 
+`blood run` starts the node: HTTP on `127.0.0.1:8080` and gRPC on
+`127.0.0.1:9090`.
+
+```sh
+curl http://127.0.0.1:8080/health
+# {"status":"ok"}
+```
+
 ## Status
 
-Fresh Blood scaffold (`main.blood`, `package.blood`). Design from
-research papers + the original problem (distributed compute over a
+Phase 1 node skeleton (`main.blood`, `package.blood`): HTTP `GET /health`
+and a gRPC `grpc.health.v1.Health/Check` handler in one process. Design
+from research papers + the original problem (distributed compute over a
 peer network) is next.
