@@ -206,11 +206,230 @@ test "grpc health dispatch model and real-handler SUT refinement" {
 }
 
 test "http health sequence survives unknown path" {
-    provide { NodeHealthLive, NodeHealth.App, http.Call.Loopback } {
+    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
         let client = NodeHealth.Client { base: "http://local" }
         assert client.health()? == HealthResponse { status: "ok" }
         let miss = http.call(http.Method.Get, "/nope-1")
         assert miss.status != 200u16
         assert client.health()? == HealthResponse { status: "ok" }
     }
+}
+
+test "announce encode decode round trips valid announcements" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let id = "node-${t.pick(100000u64)}"
+        let http_port = t.uint_span(1u64, 65535u64).to_u16()
+        let grpc_port = t.uint_span(1u64, 65535u64).to_u16()
+        let a = PeerAnnounce { node_id: id, http_port, grpc_port }
+        decode_announce(encode_announce(a)) == .Some(a)
+    }
+}
+
+test "decode rejects garbage safely" {
+    verify.property(seed: 13, trials: 200) { mut t =>
+        let text = t.ascii(24u64)
+        match decode_announce(text) {
+            .Some(a) => decode_announce(encode_announce(a)) == .Some(a),
+            .None => true,
+        }
+    }
+}
+
+test "peer table upsert, self filter, and ttl boundary" {
+    let table: Vec<PeerRecord> = []
+    let a = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16 })
+    assert ingest_announcement(mut table, a, "node-me", 1000u64)
+    assert table.len() == 1u64
+    let own = encode_announce(PeerAnnounce { node_id: "node-me", http_port: 18080u16, grpc_port: 19090u16 })
+    assert !ingest_announcement(mut table, own, "node-me", 1000u64)
+    assert table.len() == 1u64
+    let a2 = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18081u16, grpc_port: 19090u16 })
+    assert ingest_announcement(mut table, a2, "node-me", 2000u64)
+    assert table.len() == 1u64
+    let at_2000 = live_peers(table, 2000u64)
+    assert at_2000.len() == 1u64
+    assert at_2000[0].node_id == "node-a"
+    assert at_2000[0].http_port == 18081u16
+    let at_boundary = live_peers(table, 8000u64)
+    assert at_boundary.len() == 1u64
+    let expired = live_peers(table, 8001u64)
+    assert expired.len() == 0u64
+}
+
+test "peer registry and http peers endpoint over loopback" {
+    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
+        let rec = PeerRecord { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16, seen_ms: 0u64 }
+        PeerRegistry.announce(rec)
+        let client = NodeHealth.Client { base: "http://local" }
+        let expected: Vec<PeerView> = [PeerView { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16 }]
+        assert client.peers()? == expected
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum PeerAction {
+    AnnounceA,
+    AnnounceB,
+    AdvanceClockPastTtl,
+    Query,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct PeerModelState {
+    pub a_live: bool,
+    pub b_live: bool,
+    pub clock_advanced: bool,
+}
+
+@derive(Copy)
+pub struct PeerModel {}
+
+impl verify.Model<PeerModelState, PeerAction> for PeerModel {
+    fn init(_m: Self, mut out: Vec<PeerModelState>) {
+        out.push(PeerModelState { a_live: false, b_live: false, clock_advanced: false })
+    }
+    fn actions(_m: Self, s: PeerModelState, mut out: Vec<PeerAction>) {
+        out.push(PeerAction.Query)
+        if !s.clock_advanced {
+            out.push(PeerAction.AnnounceA)
+            out.push(PeerAction.AnnounceB)
+            out.push(PeerAction.AdvanceClockPastTtl)
+        }
+    }
+    fn step(_m: Self, s: PeerModelState, a: PeerAction) -> Option<PeerModelState> {
+        match a {
+            PeerAction.AnnounceA => .Some(PeerModelState { a_live: true, b_live: s.b_live, clock_advanced: s.clock_advanced }),
+            PeerAction.AnnounceB => .Some(PeerModelState { a_live: s.a_live, b_live: true, clock_advanced: s.clock_advanced }),
+            PeerAction.AdvanceClockPastTtl => {
+                if s.clock_advanced {
+                    .None
+                } else {
+                    .Some(PeerModelState { a_live: false, b_live: false, clock_advanced: true })
+                }
+            },
+            PeerAction.Query => .Some(s),
+        }
+    }
+    fn check(_m: Self, s: PeerModelState, mut broken: Vec<verify.FailureId>) {
+        if s.clock_advanced && (s.a_live || s.b_live) {
+            broken.push(verify.FailureId.invariant("peers", verify.FailureKind.Custom("ttl_expiry_clears_peers")))
+        }
+    }
+}
+
+impl verify.Named<PeerAction> for PeerModel {
+    fn action_name(_m: Self, a: PeerAction) -> str {
+        match a {
+            PeerAction.AnnounceA => "announce_a",
+            PeerAction.AnnounceB => "announce_b",
+            PeerAction.AdvanceClockPastTtl => "advance_clock_past_ttl",
+            PeerAction.Query => "query",
+        }
+    }
+}
+
+/// Concrete SUT wrapping the real `Vec<PeerRecord>` table, `ingest_announcement`, and
+/// `live_peers` over a virtual clock. `last_peers` holds the latest real query output and is
+/// excluded from the projected abstract state.
+@derive(Eq)
+pub struct PeerSut {
+    pub records: Vec<PeerRecord>,
+    pub now_ms: u64,
+    pub a_live: bool,
+    pub b_live: bool,
+    pub clock_advanced: bool,
+    pub last_peers: Vec<PeerView>,
+}
+
+pub fn PeerSut.fresh() -> PeerSut {
+    PeerSut {
+        records: [],
+        now_ms: 0u64,
+        a_live: false,
+        b_live: false,
+        clock_advanced: false,
+        last_peers: [],
+    }
+}
+
+impl verify.Snapshot<PeerSut> for PeerSut {
+    fn save(sut: Self) -> PeerSut { sut.clone() }
+    fn restore(mut sut: Self, move snap: PeerSut) { sut = snap }
+}
+
+impl verify.Sut<PeerSut, PeerAction> for PeerSut {
+    fn reset(mut sut: Self) {
+        sut = PeerSut.fresh()
+    }
+    fn apply(mut sut: Self, a: PeerAction) fails { verify.Refused } {
+        let now = sut.now_ms
+        match a {
+            PeerAction.AnnounceA => {
+                if sut.clock_advanced {
+                    fail verify.Refused {}
+                }
+                let text = encode_announce(PeerAnnounce { node_id: "node-a", http_port: 18080u16, grpc_port: 19090u16 })
+                let _ = ingest_announcement(mut sut.records, text, "node-me", now)
+            },
+            PeerAction.AnnounceB => {
+                if sut.clock_advanced {
+                    fail verify.Refused {}
+                }
+                let text = encode_announce(PeerAnnounce { node_id: "node-b", http_port: 18081u16, grpc_port: 19091u16 })
+                let _ = ingest_announcement(mut sut.records, text, "node-me", now)
+            },
+            PeerAction.AdvanceClockPastTtl => {
+                if sut.clock_advanced {
+                    fail verify.Refused {}
+                }
+                sut.now_ms += 10000u64
+            },
+            PeerAction.Query => {},
+        }
+        let live = live_peers(sut.records, sut.now_ms)
+        sut.a_live = false
+        sut.b_live = false
+        for v in live {
+            if v.node_id == "node-a" {
+                sut.a_live = true
+            }
+            if v.node_id == "node-b" {
+                sut.b_live = true
+            }
+        }
+        sut.clock_advanced = sut.now_ms >= 10000u64
+        sut.last_peers = live
+    }
+    fn observe(sut: Self) -> PeerSut { sut.clone() }
+}
+
+fn PeerSut.project(sut: PeerSut) -> PeerModelState {
+    PeerModelState {
+        a_live: sut.a_live,
+        b_live: sut.b_live,
+        clock_advanced: sut.clock_advanced,
+    }
+}
+
+test "peer discovery presence model and real-table SUT refinement" {
+    let sp = verify.spec<PeerModel, PeerModelState, PeerAction>(PeerModel {})
+    let space = sp.explore(.{ name: "peer_discovery", deadlock: true })
+    sp.refine_out(
+        space,
+        mut PeerSut.fresh(),
+        .{ name: "peer_discovery_sut" },
+        |i: PeerSut| -> PeerModelState { PeerSut.project(i) },
+        { _s: PeerModelState, a: PeerAction, sut: PeerSut =>
+            let fresh = live_peers(sut.records, sut.now_ms)
+            let expected_count: u64 = (if sut.a_live { 1u64 } else { 0u64 }) + (if sut.b_live { 1u64 } else { 0u64 })
+            let consistent: bool = fresh == sut.last_peers
+                && sut.last_peers.len() == expected_count
+                && sut.clock_advanced == (sut.now_ms >= 10000u64)
+            if a is PeerAction.Query {
+                consistent && (!sut.clock_advanced || sut.last_peers.len() == 0u64)
+            } else {
+                consistent
+            }
+        },
+    )
 }

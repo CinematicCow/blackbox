@@ -2,6 +2,53 @@ namespace blackbox
 
 pub const HTTP_PORT: u16 = 8080
 pub const GRPC_PORT: u16 = 9090
+pub const BEACON_PORT: u16 = 42420
+
+@derive(Eq, Show)
+pub struct NodeConfig {
+    pub node_id: str,
+    pub http_port: u16,
+    pub grpc_port: u16,
+    pub beacon_port: u16,
+    pub bind_any: bool,
+}
+
+priv fn env_port(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let n: u64 = std.num.parse_u64(v) ?? 0u64
+            if n >= 1u64 && n <= 65535u64 { n } else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn generated_node_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8u64)?
+    let n: u64 = 0
+    for b in bytes {
+        n = n * 256u64 + b.to_u64()
+    }
+    "node-${n}"
+}
+
+pub fn node_config() -> NodeConfig needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
+    let node_id: str = match std.sys.Env.var("BLACKBOX_NODE_ID") {
+        .Some(v) => if valid_node_id(v) { v.clone() } else { generated_node_id()? },
+        .None => generated_node_id()?,
+    }
+    let bind_any: bool = match std.sys.Env.var("BLACKBOX_BIND_ANY") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    NodeConfig {
+        node_id,
+        http_port: env_port("BLACKBOX_HTTP_PORT", HTTP_PORT.to_u64()).to_u16(),
+        grpc_port: env_port("BLACKBOX_GRPC_PORT", GRPC_PORT.to_u64()).to_u16(),
+        beacon_port: env_port("BLACKBOX_BEACON_PORT", BEACON_PORT.to_u64()).to_u16(),
+        bind_any,
+    }
+}
 
 @derive(std.Json, Eq, Show)
 pub struct HealthResponse {
@@ -12,10 +59,15 @@ pub struct HealthResponse {
 pub service NodeHealth {
     @http.get(path: "/health")
     fn health() -> HealthResponse
+    @http.get(path: "/peers")
+    fn peers() -> Vec<PeerView>
 }
 
-pub layer NodeHealthLive: NodeHealth {
+pub layer NodeHealthLive: NodeHealth needs { PeerRegistry, std.sys.Clock } {
     fn health() -> HealthResponse { HealthResponse { status: "ok" } }
+    fn peers() -> Vec<PeerView> {
+        PeerRegistry.peers(std.sys.Clock.now() / 1000000u64)
+    }
 }
 
 @derive(Copy)
@@ -37,29 +89,109 @@ impl grpc.FastUnaryHandler for GrpcHealthHandler {
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+priv fn group_addr() -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_bits(0xEF2A0001u32)
+}
+
+priv fn serve_http(port: u16, bind_any: bool) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    if bind_any {
+        http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, |_ms: u64| -> http.TickAction { .Continue })?
+    } else {
+        http.serve(port)?
+    }
+}
+
+/// UDP socket for the beacon, with address/port reuse so two nodes on one host can both listen.
+priv fn bind_beacon(port: u16) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+    fd
+}
+
+priv fn announce_loop(node_id: str, http_port: u16, grpc_port: u16, beacon_port: u16) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move sock)
+    let text = encode_announce(PeerAnnounce { node_id: node_id.clone(), http_port, grpc_port })
+    let data = std.bytes.of_str(text)
+    let group_target = std.sys.SocketAddr.v4(group_addr(), beacon_port)
+    let local_target = std.sys.SocketAddr.localhost(beacon_port)
+    loop {
+        let _ = try { std.sys.Net.send_to(sock, group_target, data)? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = try { std.sys.Net.send_to(sock, local_target, data)? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = try { std.tasks.sleep(std.time.millis(ANNOUNCE_MS.to_i64()))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn receive_loop(node_id: str, beacon_port: u16) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, PeerRegistry, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let sock = bind_beacon(beacon_port)?
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = try { std.sys.Net.join_multicast_v4(sock, group_addr(), std.sys.Ipv4Addr.UNSPECIFIED)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("blackbox: multicast join failed, loopback announcements still active"),
+    }
+    std.sys.Net.set_nonblocking(sock, true)?
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let ready: u64 = try { std.sys.Net.readable(sock)? } catch { std.sys.IoError { .. } => 0u64 }
+        if ready > 0u64 {
+            buf.clear()
+            let before = buf.len()
+            let got: bool = try {
+                let _ = std.sys.Net.recv_from(sock, mut buf, 512u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if got {
+                let slice = buf.view_range(before, buf.len())
+                let text = std.text.from_utf8_slice(slice) ?? ""
+                if !text.is_empty() {
+                    let batch: Vec<PeerRecord> = []
+                    let now_ms = std.sys.Clock.now() / 1000000u64
+                    if ingest_announcement(mut batch, text, node_id, now_ms) {
+                        match batch.get_view(0u64) {
+                            .Some(rec) => {
+                                let msg = "blackbox: peer ${rec.node_id} seen"
+                                PeerRegistry.announce(rec)
+                                std.sys.Stdio.eprintln(msg)
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     provide {
         std.sys.Host,
+        std.os.Libc,
         std.tasks.Tasks = std.tasks.PoolTasks,
         NodeHealthLive,
         NodeHealth.App,
+        PeerRegistryLive,
     } {
-        std.sys.Stdio.eprintln("blackbox: http listening on 127.0.0.1:${HTTP_PORT}")
-        std.sys.Stdio.eprintln("blackbox: grpc listening on 127.0.0.1:${GRPC_PORT}")
+        let cfg = node_config()?
+        let mode = if cfg.bind_any { "0.0.0.0" } else { "127.0.0.1" }
+        std.sys.Stdio.eprintln("blackbox: node ${cfg.node_id} http ${mode}:${cfg.http_port} grpc ${mode}:${cfg.grpc_port} beacon udp:${cfg.beacon_port}")
+        let grpc_addr: u32 = if cfg.bind_any { http.ANY_ADDR } else { http.LOOPBACK }
         let _ = all {
-            http.serve(HTTP_PORT)?,
-            grpc.serve_unary_reactor<GrpcHealthHandler>(
-                http.LOOPBACK,
-                GRPC_PORT,
-                1,
-                |_id: u64| -> GrpcHealthHandler { GrpcHealthHandler {} },
-            )?,
+            serve_http(cfg.http_port, cfg.bind_any)?,
+            grpc.serve_unary_reactor<GrpcHealthHandler>(grpc_addr, cfg.grpc_port, 1, |_id: u64| -> GrpcHealthHandler { GrpcHealthHandler {} })?,
+            announce_loop(cfg.node_id, cfg.http_port, cfg.grpc_port, cfg.beacon_port)?,
+            receive_loop(cfg.node_id, cfg.beacon_port)?,
         }
     }
 }
 
 test "http health endpoint over loopback" {
-    provide { NodeHealthLive, NodeHealth.App, http.Call.Loopback } {
+    provide { PeerRegistryLive, NodeHealthLive, NodeHealth.App, http.Call.Loopback, std.sys.Clock.Fixed } {
         let client = NodeHealth.Client { base: "http://local" }
         assert client.health()? == HealthResponse { status: "ok" }
     }
