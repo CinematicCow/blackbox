@@ -152,7 +152,12 @@ pub fn live_peers(table: Vec<PeerRecord>, now_ms: u64) -> Vec<PeerView> {
     out
 }
 
-pub fn ingest_announcement(mut table: Vec<PeerRecord>, text: str, own_id: str, now_ms: u64) -> bool {
+pub fn ingest_announcement(
+    mut table: Vec<PeerRecord>,
+    text: str,
+    own_id: str,
+    now_ms: u64
+) -> bool {
     let .Some(a) = decode_announce(text) else { return false }
     if a.node_id == own_id {
         return false
@@ -175,7 +180,8 @@ pub shareable service PeerRegistry {
 }
 
 pub layer PeerRegistryLive: PeerRegistry {
-    let table: std.sync.Shared<std.sync.Mutex<Vec<PeerRecord>>> = std.sync.Shared.new_mutex<Vec<PeerRecord>>([])
+    let table: std.sync.Shared<std.sync.Mutex<Vec<PeerRecord>>> =
+        std.sync.Shared.new_mutex<Vec<PeerRecord>>([])
     fn announce(rec: PeerRecord) {
         let owned = rec.clone()
         std.sync.Shared.with_mutex<Vec<PeerRecord>, ()>(table, |mut t: Vec<PeerRecord>| {
@@ -183,8 +189,11 @@ pub layer PeerRegistryLive: PeerRegistry {
         })
     }
     fn peers(now_ms: u64) -> Vec<PeerView> {
-        std.sync.Shared.with_mutex<Vec<PeerRecord>, Vec<PeerView>>(table, |mut t: Vec<PeerRecord>| -> Vec<PeerView> {
-            live_peers(t, now_ms)
-        })
+        std.sync.Shared.with_mutex<Vec<PeerRecord>, Vec<PeerView>>(
+            table,
+            |mut t: Vec<PeerRecord>| -> Vec<PeerView> {
+                live_peers(t, now_ms)
+            }
+        )
     }
 }

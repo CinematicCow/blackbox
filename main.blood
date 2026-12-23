@@ -111,7 +111,9 @@ priv fn announce_ip(bind_any: bool) -> str needs { std.sys.Net } {
     if !bind_any {
         return "127.0.0.1"
     }
-    let addrs = try { std.sys.Net.local_addrs()? } catch { std.sys.IoError { .. } => return "127.0.0.1" }
+    let addrs = try { std.sys.Net.local_addrs()? } catch {
+        std.sys.IoError { .. } => return "127.0.0.1"
+    }
     for a in addrs {
         let t = a.text()
         if t != "127.0.0.1" {
@@ -121,16 +123,24 @@ priv fn announce_ip(bind_any: bool) -> str needs { std.sys.Net } {
     "127.0.0.1"
 }
 
-priv fn serve_http(port: u16, bind_any: bool) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_http(port: u16, bind_any: bool)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
     if bind_any {
-        http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, |_ms: u64| -> http.TickAction { .Continue })?
+        http.serve_with(
+            port,
+            http.ServeOptions { addr: http.ANY_ADDR },
+            |_ms: u64| -> http.TickAction { .Continue }
+        )?
     } else {
         http.serve(port)?
     }
 }
 
 /// UDP socket for the beacon, with address/port reuse so two nodes on one host can both listen.
-priv fn bind_beacon(port: u16) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+priv fn bind_beacon(port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
     let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
@@ -139,31 +149,64 @@ priv fn bind_beacon(port: u16) -> std.os.Fd needs { std.sys.Net, std.os.Libc } f
     fd
 }
 
-priv fn announce_loop(node_id: str, http_port: u16, grpc_port: u16, ip: str, beacon_port: u16) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn announce_loop(
+    node_id: str,
+    http_port: u16,
+    grpc_port: u16,
+    ip: str,
+    beacon_port: u16
+) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let sock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move sock)
-    let text = encode_announce(PeerAnnounce { node_id: node_id.clone(), http_port, grpc_port, ip: ip.clone() })
+    let text = encode_announce(PeerAnnounce {
+        node_id: node_id.clone(),
+        http_port,
+        grpc_port,
+        ip: ip.clone()
+    })
     let data = std.bytes.of_str(text)
     let group_target = std.sys.SocketAddr.v4(group_addr(), beacon_port)
     let local_target = std.sys.SocketAddr.localhost(beacon_port)
     loop {
-        let _ = try { std.sys.Net.send_to(sock, group_target, data)? } catch { std.sys.IoError { .. } => 0u64 }
-        let _ = try { std.sys.Net.send_to(sock, local_target, data)? } catch { std.sys.IoError { .. } => 0u64 }
-        let _ = try { std.tasks.sleep(std.time.millis(ANNOUNCE_MS.to_i64()))? } catch { std.tasks.Cancelled { .. } => return }
+        let _ = try { std.sys.Net.send_to(sock, group_target, data)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.sys.Net.send_to(sock, local_target, data)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(ANNOUNCE_MS.to_i64()))? } catch {
+            std.tasks.Cancelled { .. } => return
+        }
     }
 }
 
-priv fn receive_loop(node_id: str, beacon_port: u16) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, PeerRegistry, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+priv fn receive_loop(node_id: str, beacon_port: u16)
+    needs {
+        std.sys.Net,
+        std.sys.Clock,
+        std.tasks.Tasks,
+        PeerRegistry,
+        std.os.Libc,
+        std.sys.Stdio
+    }
+    fails { std.sys.IoError, std.os.Errno } {
     let sock = bind_beacon(beacon_port)?
     defer std.sys.Net.close_quiet(move sock)
-    let _ = try { std.sys.Net.join_multicast_v4(sock, group_addr(), std.sys.Ipv4Addr.UNSPECIFIED)? } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("blackbox: multicast join failed, loopback announcements still active"),
+    let _ = try {
+        std.sys.Net.join_multicast_v4(sock, group_addr(), std.sys.Ipv4Addr.UNSPECIFIED)?
+    } catch {
+        std.sys.IoError { .. } =>
+            std.sys.Stdio.eprintln(
+                "blackbox: multicast join failed, loopback announcements still active"
+            ),
     }
     std.sys.Net.set_nonblocking(sock, true)?
     let buf = std.bytes.Bytes.with_capacity(512u64)
     loop {
         if std.tasks.scope_cancelled() { return }
-        let ready: u64 = try { std.sys.Net.readable(sock)? } catch { std.sys.IoError { .. } => 0u64 }
+        let ready: u64 = try { std.sys.Net.readable(sock)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
         if ready > 0u64 {
             buf.clear()
             let before = buf.len()
@@ -189,7 +232,8 @@ priv fn receive_loop(node_id: str, beacon_port: u16) needs { std.sys.Net, std.sy
                                     ip: src_ip.clone(),
                                     seen_ms: rec.seen_ms,
                                 }
-                                let msg = "blackbox: peer ${observed.node_id} seen at ${observed.ip}"
+                                let msg =
+                                    "blackbox: peer ${observed.node_id} seen at ${observed.ip}"
                                 PeerRegistry.announce(observed)
                                 std.sys.Stdio.eprintln(msg)
                             },
@@ -199,7 +243,9 @@ priv fn receive_loop(node_id: str, beacon_port: u16) needs { std.sys.Net, std.sy
                 }
             }
         }
-        let _ = try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => return }
+        let _ = try { std.tasks.sleep(std.time.millis(50))? } catch {
+            std.tasks.Cancelled { .. } => return
+        }
     }
 }
 
@@ -364,7 +410,9 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } 
             }
             0u8
         } else {
-            std.sys.Stdio.eprintln("blackbox: unknown BLACKBOX_MODE '${cfg.mode}' (want node or coordinator)")
+            std.sys.Stdio.eprintln(
+                "blackbox: unknown BLACKBOX_MODE '${cfg.mode}' (want node or coordinator)"
+            )
             1u8
         }
     }
