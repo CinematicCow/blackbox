@@ -1,0 +1,152 @@
+/// Phase 2 peer discovery core: announcement wire format, peer table, and registry service.
+namespace blackbox
+
+pub const PEER_TTL_MS: u64 = 6000
+pub const ANNOUNCE_MS: u64 = 2000
+
+@derive(Eq, Show)
+pub struct PeerAnnounce {
+    pub node_id: str,
+    pub http_port: u16,
+    pub grpc_port: u16,
+}
+
+/// A node id is 1..=32 bytes of `[A-Za-z0-9-]`.
+pub fn valid_node_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 32u64 {
+        return false
+    }
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn encode_announce(a: PeerAnnounce) -> str {
+    "blackbox/1 ${a.node_id} ${a.http_port} ${a.grpc_port}"
+}
+
+priv fn decode_port(s: str) -> Option<u16> {
+    let n: u64 = std.num.parse_u64(s) ?? 0u64
+    if n < 1u64 || n > 65535u64 {
+        .None
+    } else {
+        .Some(n.to_u16())
+    }
+}
+
+pub fn decode_announce(s: str) -> Option<PeerAnnounce> {
+    if s.len() > 128u64 {
+        return .None
+    }
+    let parts = s.split(" ")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let .Some(p0) = parts.get_view(0u64) else { return .None }
+    if p0 != "blackbox/1" {
+        return .None
+    }
+    let .Some(p1) = parts.get_view(1u64) else { return .None }
+    if !valid_node_id(p1) {
+        return .None
+    }
+    let .Some(p2) = parts.get_view(2u64) else { return .None }
+    let .Some(p3) = parts.get_view(3u64) else { return .None }
+    let .Some(http_port) = decode_port(p2) else { return .None }
+    let .Some(grpc_port) = decode_port(p3) else { return .None }
+    .Some(PeerAnnounce {
+        node_id: p1.to_owned(),
+        http_port,
+        grpc_port,
+    })
+}
+
+@derive(Eq, Show)
+pub struct PeerRecord {
+    pub node_id: str,
+    pub http_port: u16,
+    pub grpc_port: u16,
+    pub seen_ms: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PeerView {
+    pub node_id: str,
+    pub http_port: u16,
+    pub grpc_port: u16,
+}
+
+pub fn upsert_peer(mut table: Vec<PeerRecord>, move rec: PeerRecord) {
+    let found: Option<u64> = table.find_index(|p: PeerRecord| p.node_id == rec.node_id)
+    match found {
+        .Some(i) => {
+            table.set(i, move rec) ?? ()
+        },
+        .None => {
+            table.push(move rec)
+        },
+    }
+}
+
+pub fn live_peers(table: Vec<PeerRecord>, now_ms: u64) -> Vec<PeerView> {
+    let out: Vec<PeerView> = Vec.new()
+    for rec in table {
+        let live: bool = if rec.seen_ms >= now_ms {
+            true
+        } else {
+            now_ms - rec.seen_ms <= PEER_TTL_MS
+        }
+        if live {
+            out.push(PeerView {
+                node_id: rec.node_id.clone(),
+                http_port: rec.http_port,
+                grpc_port: rec.grpc_port,
+            })
+        }
+    }
+    out.sort_by(|a: PeerView, b: PeerView| -> std.Ordering { std.text.cmp(a.node_id, b.node_id) })
+    out
+}
+
+pub fn ingest_announcement(mut table: Vec<PeerRecord>, text: str, own_id: str, now_ms: u64) -> bool {
+    let .Some(a) = decode_announce(text) else { return false }
+    if a.node_id == own_id {
+        return false
+    }
+    let rec = PeerRecord {
+        node_id: a.node_id,
+        http_port: a.http_port,
+        grpc_port: a.grpc_port,
+        seen_ms: now_ms,
+    }
+    upsert_peer(mut table, move rec)
+    true
+}
+
+/// Shared peer table for the HTTP layer and the discovery receive loop.
+pub shareable service PeerRegistry {
+    fn announce(rec: PeerRecord)
+    fn peers(now_ms: u64) -> Vec<PeerView>
+}
+
+pub layer PeerRegistryLive: PeerRegistry {
+    let table: std.sync.Shared<std.sync.Mutex<Vec<PeerRecord>>> = std.sync.Shared.new_mutex<Vec<PeerRecord>>([])
+    fn announce(rec: PeerRecord) {
+        let owned = rec.clone()
+        std.sync.Shared.with_mutex<Vec<PeerRecord>, ()>(table, |mut t: Vec<PeerRecord>| {
+            upsert_peer(mut t, move owned)
+        })
+    }
+    fn peers(now_ms: u64) -> Vec<PeerView> {
+        std.sync.Shared.with_mutex<Vec<PeerRecord>, Vec<PeerView>>(table, |mut t: Vec<PeerRecord>| -> Vec<PeerView> {
+            live_peers(t, now_ms)
+        })
+    }
+}

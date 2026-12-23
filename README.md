@@ -33,9 +33,49 @@ curl http://127.0.0.1:8080/health
 # {"status":"ok"}
 ```
 
-## Status
+## Phase 2: Peer Discovery
 
-Phase 1 node skeleton (`main.blood`, `package.blood`): HTTP `GET /health`
-and a gRPC `grpc.health.v1.Health/Check` handler in one process. Design
-from research papers + the original problem (distributed compute over a
-peer network) is next.
+`peer.blood` holds the announcement wire format, peer table, and
+`PeerRegistry` service; `main.blood` runs the announcer and receiver loops
+beside the HTTP/gRPC servers.
+
+### Configuration
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `BLACKBOX_NODE_ID` | generated `node-<u64>` | 1–32 chars of `[A-Za-z0-9-]`; invalid values fall back to a generated id |
+| `BLACKBOX_HTTP_PORT` | `8080` | HTTP port (1–65535; invalid falls back) |
+| `BLACKBOX_GRPC_PORT` | `9090` | gRPC port (1–65535; invalid falls back) |
+| `BLACKBOX_BEACON_PORT` | `42420` | UDP discovery port (1–65535; invalid falls back) |
+| `BLACKBOX_BIND_ANY` | unset | `1` binds `0.0.0.0` for HTTP/gRPC; otherwise loopback `127.0.0.1` |
+
+### Peers endpoint
+
+```sh
+curl http://127.0.0.1:8080/peers
+# [{"node_id":"node-b","http_port":18081,"grpc_port":19091}]
+```
+
+`GET /health` remains `{"status":"ok"}`.
+
+### Discovery
+
+Each node sends `blackbox/1 <node_id> <http_port> <grpc_port>` every 2s
+(`ANNOUNCE_MS = 2000`) over UDP to the multicast group `239.42.0.1` on
+the beacon port and to unicast loopback `127.0.0.1:<beacon_port>`.
+Receivers bind the beacon port, join the multicast group (falling back
+silently to loopback-only if the join fails), decode and self-filter
+announcements, and update a shared peer table (last-seen timestamp per
+node id). `/peers` returns records whose last-seen is within 6s
+(`PEER_TTL_MS = 6000`, inclusive; clock skew where `seen >= now` counts as
+live), sorted ascending by `node_id`.
+
+### Limitations
+
+- LAN-local discovery only: IPv4 multicast with the OS default interface
+  and TTL; no mDNS, no NAT traversal, no cross-subnet routing.
+- HTTP/gRPC bind to loopback unless `BLACKBOX_BIND_ANY=1`; a remote node
+  cannot fetch `/peers` over the network without that.
+- The beacon socket sets `SO_REUSEADDR`/`SO_REUSEPORT` via `std.os`
+  (`std.os.Libc`), so `package.blood` declares `ffi: Ffi { symbols: [] }`.
+- Node ids are opaque strings limited to `[A-Za-z0-9-]`, 1–32 bytes.
