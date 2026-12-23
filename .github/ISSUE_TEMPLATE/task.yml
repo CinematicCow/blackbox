@@ -1,7 +1,7 @@
 name: Task
 description: One sub-issue of a phase, delivered as small PR batches
 title: "feat: "
-labels: [task]
+labels: [enhancement]
 body:
   - type: textarea
     id: what
