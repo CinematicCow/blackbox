@@ -1,13 +1,88 @@
 namespace blackbox
 
-pub fn greet() -> str {
-    "hello from blackbox\n"
+pub const HTTP_PORT: u16 = 8080
+pub const GRPC_PORT: u16 = 9090
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+@derive(http.Api)
+pub service NodeHealth {
+    @http.get(path: "/health")
+    fn health() -> HealthResponse
 }
 
-test "greets" {
-    assert greet() == "hello from blackbox\n"
+pub layer NodeHealthLive: NodeHealth {
+    fn health() -> HealthResponse { HealthResponse { status: "ok" } }
+}
+
+@derive(Copy)
+pub struct GrpcHealthHandler {}
+
+impl grpc.FastUnaryHandler for GrpcHealthHandler {
+    fn handle_unary_into(
+        mut _h: GrpcHealthHandler,
+        path: str,
+        _payload: [u8],
+        mut out: std.bytes.Bytes,
+    ) -> Option<grpc.Status> {
+        if path != "/grpc.health.v1.Health/Check" {
+            return .Some(grpc.Status.unimplemented("unknown method"))
+        }
+        out.push_byte(8u8)
+        out.push_byte(1u8)
+        .None
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        NodeHealthLive,
+        NodeHealth.App,
+    } {
+        std.sys.Stdio.eprintln("blackbox: http listening on 127.0.0.1:${HTTP_PORT}")
+        std.sys.Stdio.eprintln("blackbox: grpc listening on 127.0.0.1:${GRPC_PORT}")
+        let _ = all {
+            http.serve(HTTP_PORT)?,
+            grpc.serve_unary_reactor<GrpcHealthHandler>(
+                http.LOOPBACK,
+                GRPC_PORT,
+                1,
+                |_id: u64| -> GrpcHealthHandler { GrpcHealthHandler {} },
+            )?,
+        }
+    }
+}
+
+test "http health endpoint over loopback" {
+    provide { NodeHealthLive, NodeHealth.App, http.Call.Loopback } {
+        let client = NodeHealth.Client { base: "http://local" }
+        assert client.health()? == HealthResponse { status: "ok" }
+    }
+}
+
+test "grpc health handler answers the health check" {
+    let h = GrpcHealthHandler {}
+    let out = std.bytes.Bytes.zeroed(5u64)
+    let reply = h.handle_unary_into("/grpc.health.v1.Health/Check", [], mut out)
+    assert reply is .None
+    assert out.len() == 7u64
+    assert out.byte(5u64) == 8u8
+    assert out.byte(6u64) == 1u8
+}
+
+test "grpc health handler rejects unknown methods" {
+    let h = GrpcHealthHandler {}
+    let out = std.bytes.Bytes.zeroed(5u64)
+    let reply = h.handle_unary_into("/grpc.health.v1.Health/Watch", [], mut out)
+    let status: grpc.Status = match reply {
+        .Some(s) => s,
+        .None => grpc.Status.ok(),
+    }
+    assert status.code == grpc.Code.Unimplemented
+    assert out.len() == 5u64
 }
