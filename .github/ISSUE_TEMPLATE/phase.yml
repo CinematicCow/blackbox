@@ -1,7 +1,7 @@
 name: Phase
 description: Epic for one phase of work, tracked through sub-issues and PRs
 title: "phase: "
-labels: [phase]
+labels: [enhancement]
 body:
   - type: textarea
     id: goal
