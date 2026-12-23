@@ -1,0 +1,864 @@
+/// Blackbox node console: a small dark sci-fi GUI over a running node's HTTP API.
+/// Pure formatting and parsing live here with inline tests; `draw`/`on` wire them to `pkg/ui`.
+namespace blackbox_gui
+
+pub const DEFAULT_NODE_URL: str = "http://127.0.0.1:8080"
+pub const WIN_TITLE: str = "Blackbox // Node Console"
+pub const WIN_W: f32 = 720.0
+pub const WIN_H: f32 = 640.0
+pub const MAX_URL_LEN: u64 = 256u64
+pub const MAX_PEERS: u64 = 8u64
+pub const MAX_BODY_BYTES: u64 = 65536u64
+pub const MAX_FRAME: u64 = 1_000_000_000u64
+pub const POLL_EVERY_TICKS: u64 = 2u64
+pub const TICK_MS: i64 = 500i64
+pub const SIGNAL_BARS: u64 = 4u64
+pub const TAU: f32 = 6.2831855
+
+pub const HTTP_CONNECT_MS: u64 = 400u64
+pub const HTTP_HEADERS_MS: u64 = 1000u64
+pub const HTTP_TOTAL_MS: u64 = 1500u64
+pub const HTTP_IDLE_MS: u64 = 600u64
+
+// ---------- Wire types (match the node's /peers and /tasks JSON) ----------
+
+@derive(std.Json, Eq, Show)
+pub struct PeerRow {
+    pub node_id: str,
+    pub http_port: u16,
+    pub grpc_port: u16,
+    pub ip: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskSend {
+    pub task_id: str,
+    pub kind: str,
+    pub payload: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskReply {
+    pub task_id: str,
+    pub status: str,
+    pub output: str,
+    pub error: str,
+}
+
+@derive(Eq)
+pub struct PollOut {
+    pub online: bool,
+    pub peers: Vec<PeerRow>,
+    pub error: str,
+}
+
+// ---------- Pure logic ----------
+
+/// Defaults to the loopback node for missing, empty, oversized, or non-HTTP values.
+pub fn resolve_node_url(raw: Option<str>) -> str {
+    let .Some(v) = raw else { return DEFAULT_NODE_URL }
+    let trimmed = v.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
+        return DEFAULT_NODE_URL
+    }
+    let scheme_len: u64 = if trimmed.starts_with("https://") {
+        8u64
+    } else if trimmed.starts_with("http://") {
+        7u64
+    } else {
+        return DEFAULT_NODE_URL
+    }
+    let end = strip_trailing_slashes(trimmed, scheme_len)
+    if end <= scheme_len {
+        return DEFAULT_NODE_URL
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn strip_trailing_slashes(s: str, floor: u64) -> u64 {
+    let end = s.len()
+    let steps: u64 = 0u64
+    while end > floor && steps < MAX_URL_LEN && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+        steps += 1u64
+    }
+    end
+}
+
+pub fn status_text(online: bool) -> str {
+    if online { "ONLINE" } else { "OFFLINE" }
+}
+
+pub fn status_detail(online: bool, peer_count: u64, err: str) -> str {
+    if online {
+        if peer_count == 1u64 {
+            "1 PEER LINKED"
+        } else {
+            "${peer_count} PEERS LINKED"
+        }
+    } else if err.is_empty() {
+        "NODE UNREACHABLE"
+    } else {
+        "NODE UNREACHABLE // ${err}"
+    }
+}
+
+pub fn parse_peers(body: str) -> Result<Vec<PeerRow>, str> {
+    if body.is_empty() {
+        return .Err("EMPTY RESPONSE")
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return .Err("RESPONSE TOO LARGE")
+    }
+    let all: Vec<PeerRow> = try { std.json.decode<Vec<PeerRow>>(body)? } catch {
+        std.json.Bad { .. } => return .Err("BAD PEERS JSON"),
+    }
+    let out: Vec<PeerRow> = Vec.with_capacity(MAX_PEERS)
+    let keep = std.num.min<u64>(all.len(), MAX_PEERS)
+    for i in 0..keep {
+        let .Some(row) = all.get_cloned(i) else { break }
+        out.push(row)
+    }
+    .Ok(out)
+}
+
+pub fn format_peer_row(p: PeerRow) -> str {
+    "${p.node_id}  ${p.ip}:${p.http_port}  GRPC ${p.grpc_port}"
+}
+
+pub fn peer_endpoint(p: PeerRow) -> str {
+    "http://${p.ip}:${p.http_port}/tasks"
+}
+
+pub fn task_id_for(seq: u64) -> str {
+    "gui-${seq}"
+}
+
+pub fn encode_task_request(task_id: str) -> str {
+    std.json.encode(TaskSend {
+        task_id: task_id.clone(),
+        kind: "sha256",
+        payload: "hello swarm",
+    })
+}
+
+pub fn parse_task_result(body: str) -> Result<TaskReply, str> {
+    if body.is_empty() {
+        return .Err("EMPTY RESPONSE")
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return .Err("RESPONSE TOO LARGE")
+    }
+    let reply: TaskReply = try { std.json.decode<TaskReply>(body)? } catch {
+        std.json.Bad { .. } => return .Err("BAD TASK JSON"),
+    }
+    .Ok(reply)
+}
+
+pub fn format_task_result(r: TaskReply) -> str {
+    if r.status == "done" {
+        if r.output.is_empty() {
+            "DONE // NO OUTPUT"
+        } else {
+            "DONE // ${r.output}"
+        }
+    } else if r.status == "error" {
+        if r.error.is_empty() {
+            "ERROR // NO DETAIL"
+        } else {
+            "ERROR // ${r.error}"
+        }
+    } else if r.output.is_empty() {
+        "${r.status} // ${r.error}"
+    } else {
+        "${r.status} // ${r.output}"
+    }
+}
+
+/// Tick-driven pulse level in `[0.3, 1.0]`, cycling over four frames.
+pub fn pulse_level(frame: u64) -> f32 {
+    let phase = frame % 4u64
+    if phase == 0u64 {
+        1.0
+    } else if phase == 1u64 {
+        0.65
+    } else if phase == 2u64 {
+        0.3
+    } else {
+        0.65
+    }
+}
+
+/// Number of lit signal bars (`0..=4`) for peer `index`; offline always lights none.
+pub fn signal_bars(frame: u64, index: u64, online: bool) -> u64 {
+    if !online {
+        return 0u64
+    }
+    let f = frame % 4u64
+    let i = index % 4u64
+    (f + i) % 4u64 + 1u64
+}
+
+// ---------- HTTP (all failures become OFFLINE/error text, never a trap) ----------
+
+priv fn request_options() -> http.RequestOptions {
+    http.RequestOptions {
+        bearer: .None,
+        headers: [],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: HTTP_CONNECT_MS,
+            headers_ms: HTTP_HEADERS_MS,
+            total_ms: HTTP_TOTAL_MS,
+            idle_ms: HTTP_IDLE_MS,
+        }),
+        max_response_bytes: .Some(MAX_BODY_BYTES),
+    }
+}
+
+priv fn offline(error: str) -> PollOut {
+    PollOut { online: false, peers: Vec.new<PeerRow>(), error: error.clone() }
+}
+
+pub fn fetch_peers(base: str) -> PollOut needs { http.Client } {
+    let url = "${base}/peers"
+    let res = try { http.Client.get(url, request_options())? } catch {
+        http.ClientError.Request { .. } => return offline("REQUEST FAILED"),
+        http.ClientError.Response { status, .. } => return offline("HTTP ${status}"),
+    }
+    if res.status != 200u16 {
+        return offline("HTTP ${res.status}")
+    }
+    let body = try { std.text.from_utf8_slice(res.body.view_of())? } catch {
+        std.Malformed { .. } => return offline("BAD UTF-8"),
+    }
+    match parse_peers(body) {
+        .Ok(peers) => PollOut { online: true, peers, error: "" },
+        .Err(err) => offline(err),
+    }
+}
+
+pub fn run_task_on(peer: PeerRow, task_id: str) -> str needs { http.Client } {
+    let url = peer_endpoint(peer)
+    let payload = encode_task_request(task_id)
+    let res = try {
+        http.Client.post(url, http.ClientBody.Json { data: payload }, request_options())?
+    } catch {
+        http.ClientError.Request { .. } => return "ERROR // POST TO ${peer.node_id} FAILED",
+        http.ClientError.Response { status, .. } => {
+            return "ERROR // HTTP ${status} FROM ${peer.node_id}"
+        },
+    }
+    if res.status != 200u16 {
+        return "ERROR // HTTP ${res.status} FROM ${peer.node_id}"
+    }
+    let body = try { std.text.from_utf8_slice(res.body.view_of())? } catch {
+        std.Malformed { .. } => return "ERROR // BAD UTF-8 FROM ${peer.node_id}",
+    }
+    match parse_task_result(body) {
+        .Ok(reply) => format_task_result(reply),
+        .Err(err) => "ERROR // ${err}",
+    }
+}
+
+// ---------- App state and message loop ----------
+
+@derive(Eq)
+pub struct State {
+    pub base: str = "http://127.0.0.1:8080",
+    pub online: bool = false,
+    pub peers: Vec<PeerRow> = [],
+    pub status_note: str = "",
+    pub task_out: str = "",
+    pub task_seq: u64 = 0u64,
+    pub frame: u64 = 0u64,
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick,
+    Refresh,
+    RunTest,
+}
+
+priv fn refresh_state(mut s: State) needs { http.Client } {
+    let PollOut { online, peers, error } = fetch_peers(s.base)
+    s.online = online
+    s.peers = peers
+    s.status_note = error
+}
+
+priv fn run_test(mut s: State) needs { http.Client } {
+    match s.peers.get_cloned(0u64) {
+        .Some(peer) => {
+            s.task_seq += 1u64
+            s.task_out = run_task_on(peer, task_id_for(s.task_seq))
+        },
+        .None => {
+            s.task_out = if s.online {
+                "ERROR // NO PEERS TO DISPATCH"
+            } else {
+                "ERROR // NODE OFFLINE"
+            }
+        },
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { http.Client } {
+    match msg {
+        .Tick => {
+            if s.frame % POLL_EVERY_TICKS == 0u64 {
+                refresh_state(mut s)
+            }
+            if s.frame >= MAX_FRAME {
+                s.frame = 0u64
+            } else {
+                s.frame += 1u64
+            }
+            cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+        },
+        .Refresh => refresh_state(mut s),
+        .RunTest => run_test(mut s),
+    }
+    move cmds
+}
+
+// ---------- Palette ----------
+
+priv fn col_bg() -> ui.Color { ui.Color.from_rgb(0x05080fu32, 1.0) }
+priv fn col_panel() -> ui.Color { ui.Color.from_rgb(0x0b1220u32, 1.0) }
+priv fn col_border() -> ui.Color { ui.Color.from_rgb(0x1b2b44u32, 1.0) }
+priv fn col_cyan() -> ui.Color { ui.Color.from_rgb(0x38e8ffu32, 1.0) }
+priv fn col_green() -> ui.Color { ui.Color.from_rgb(0x33ff99u32, 1.0) }
+priv fn col_red() -> ui.Color { ui.Color.from_rgb(0xff4d6du32, 1.0) }
+priv fn col_white() -> ui.Color { ui.Color.from_rgb(0xe6f1ffu32, 1.0) }
+priv fn col_dim() -> ui.Color { ui.Color.from_rgb(0x7a8ba6u32, 1.0) }
+priv fn col_bar_dim() -> ui.Color { ui.Color.from_rgb(0x24364fu32, 1.0) }
+priv fn col_btn() -> ui.Color { ui.Color.from_rgb(0x0f2238u32, 1.0) }
+priv fn col_btn_hover() -> ui.Color { ui.Color.from_rgb(0x163a5cu32, 1.0) }
+priv fn col_btn_press() -> ui.Color { ui.Color.from_rgb(0x0a1a2cu32, 1.0) }
+
+// ---------- Canvas painters ----------
+
+fn paint_rect(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    if !(x1 > x0) || !(y1 > y0) {
+        return
+    }
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y0)
+    let p = ui.canvas.Pt.new(x1, y1)
+    let q = ui.canvas.Pt.new(x0, y1)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(a, p, q, ink, 0u32)
+}
+
+fn paint_disc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color) {
+    let segments: u64 = 12u64
+    let step = TAU / segments.to_f32()
+    let prev = ui.canvas.Pt.new(center.x + radius, center.y)
+    for i in 1..=segments {
+        let angle = step * i.to_f32()
+        let nx = center.x + radius * std.f32.cos(angle)
+        let ny = center.y + radius * std.f32.sin(angle)
+        let next = ui.canvas.Pt.new(nx, ny)
+        c.tri_solid(center, prev, next, ink, 0u32)
+        prev = next
+    }
+}
+
+fn paint_status_dot(mut c: ui.canvas.Ctx, online: bool, pulse: f32) {
+    let center = ui.canvas.Pt.new(c.bounds.w * 0.5, c.bounds.h * 0.5)
+    let core = if online { col_green() } else { col_red() }
+    let ring_r = 10.0 + pulse * 5.0
+    let pulse_st = ui.canvas.StrokeStyle {
+        width: 1.6,
+        ink: core.with_alpha(0.15 + 0.6 * (1.0 - pulse)),
+        caps: ui.CAP_ROUND,
+    }
+    c.arc(center, ring_r, 0.0, TAU, pulse_st)
+    let orbit_st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: core.with_alpha(0.3),
+        caps: ui.CAP_ROUND,
+    }
+    c.arc(center, 7.5, 0.0, TAU, orbit_st)
+    paint_disc(mut c, center, 3.4 + pulse * 0.9, core)
+}
+
+fn paint_signal_bars(mut c: ui.canvas.Ctx, lit: u64, online: bool) {
+    let slot = c.bounds.w / SIGNAL_BARS.to_f32()
+    let bar_w: f32 = 4.0
+    let max_h: f32 = c.bounds.h - 2.0
+    let base_y: f32 = c.bounds.h - 1.0
+    for i in 0..SIGNAL_BARS {
+        let frac = (i + 1u64).to_f32() / SIGNAL_BARS.to_f32()
+        let h = max_h * (0.3 + 0.7 * frac)
+        let x0 = slot * i.to_f32() + (slot - bar_w) * 0.5
+        let ink = if online && i < lit { col_cyan() } else { col_bar_dim() }
+        paint_rect(mut c, x0, base_y - h, x0 + bar_w, base_y, ink)
+    }
+}
+
+fn paint_radar(mut c: ui.canvas.Ctx) {
+    let cx = c.bounds.w * 0.5
+    let cy = c.bounds.h * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let r = std.num.min<f32>(c.bounds.w, c.bounds.h) * 0.42
+    let ring_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_border(), caps: ui.CAP_ROUND }
+    c.arc(center, r, 0.0, TAU, ring_st)
+    c.arc(center, r * 0.55, 0.0, TAU, ring_st)
+    let sweep_st = ui.canvas.StrokeStyle {
+        width: 1.8,
+        ink: col_cyan(),
+        s0: 0.0,
+        s1: 0.28,
+        tail_feather_px: 10.0,
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Spin { rad_per_s: 1.8 },
+    }
+    c.arc(center, r, 0.0, TAU, sweep_st)
+    let tick_st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: col_cyan().with_alpha(0.75),
+        caps: ui.CAP_ROUND,
+    }
+    c.line(center, ui.canvas.Pt.new(cx + r, cy), tick_st)
+}
+
+fn paint_accent(mut c: ui.canvas.Ctx) {
+    let y = c.bounds.h * 0.5
+    let w = c.bounds.w
+    let base_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_border(), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), base_st)
+    let pulse_st = ui.canvas.StrokeStyle {
+        width: 1.6,
+        ink: col_cyan().with_alpha(0.9),
+        s0: 0.0,
+        s1: 0.2,
+        tail_feather_px: 30.0,
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Slide { period_ns: 2_600_000_000u64 },
+    }
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), pulse_st)
+}
+
+// ---------- View ----------
+
+fn draw_header(mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style {
+        color: .Some(col_cyan()),
+        font: ui.Font.sized(17.0, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(col_dim()),
+        font: ui.Font.sized(10.0, ui.FACE_MONO),
+    })
+    v.row("header", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        v.col("titles", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+            v.text("title", "BLACKBOX // NODE CONSOLE", title_st)
+            v.text("sub", "SWARM TELEMETRY LINK :: v0.1", sub_st)
+        }
+        v.canvas("radar", ui.Size { w: 46.0, h: 46.0 }) { mut c, _t => paint_radar(mut c) }
+    }
+    v.canvas("accent", ui.Size { w: 676.0, h: 8.0 }) { mut c, _t => paint_accent(mut c) }
+}
+
+fn draw_status(mut v: ui.View<Msg>, s: State) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let pulse = pulse_level(s.frame)
+    v.row("status", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: panel_st }) { mut v =>
+        v.canvas("dot", ui.Size { w: 34.0, h: 34.0 }) { mut c, _t =>
+            paint_status_dot(mut c, s.online, pulse)
+        }
+        v.col("status_text", ui.Box { gap: 3.0, w: .Fill }) { mut v =>
+            let state_st = v.style(ui.Style {
+                color: .Some(if s.online { col_green() } else { col_red() }),
+                font: ui.Font.sized(15.0, ui.FACE_BOLD),
+            })
+            let detail_st = v.style(ui.Style {
+                color: .Some(col_dim()),
+                font: ui.Font.sized(10.0, ui.FACE_MONO),
+            })
+            v.text("state", status_text(s.online), state_st)
+            v.text("detail", status_detail(s.online, s.peers.len(), s.status_note), detail_st)
+        }
+        let node_st = v.style(ui.Style {
+            color: .Some(col_dim()),
+            font: ui.Font.sized(9.0, ui.FACE_MONO),
+        })
+        v.text("node", s.base, node_st)
+    }
+}
+
+fn draw_actions(mut v: ui.View<Msg>) {
+    let refresh_st = v.style(ui.Style {
+        bg: .Some(col_btn()),
+        hover_bg: .Some(col_btn_hover()),
+        pressed_bg: .Some(col_btn_press()),
+        border: .Some(col_cyan()),
+        border_w: 1.0,
+        color: .Some(col_cyan()),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 9.0),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+    let run_st = v.style(ui.Style {
+        bg: .Some(col_btn()),
+        hover_bg: .Some(col_btn_hover()),
+        pressed_bg: .Some(col_btn_press()),
+        border: .Some(col_green()),
+        border_w: 1.0,
+        color: .Some(col_green()),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 9.0),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(col_dim()),
+        font: ui.Font.sized(9.0, ui.FACE_MONO),
+    })
+    v.row("actions", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.button_styled("refresh", "REFRESH", refresh_st, Msg.Refresh)
+        v.button_styled("run", "RUN SHA256 TEST", run_st, Msg.RunTest)
+        v.spacer("grow", .Fill, .Fixed { pt: 24.0 })
+        v.text("hint", "POLL 1.0s :: POST /tasks", hint_st)
+    }
+}
+
+fn draw_peer_row(mut v: ui.View<Msg>, p: PeerRow, index: u64, frame: u64, online: bool) {
+    let lit = signal_bars(frame, index, online)
+    let id_st = v.style(ui.Style {
+        color: .Some(col_white()),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(col_dim()),
+        font: ui.Font.sized(10.0, ui.FACE_MONO),
+    })
+    v.row_at("peer", index, ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.canvas("bars", ui.Size { w: 34.0, h: 18.0 }) { mut c, _t =>
+            paint_signal_bars(mut c, lit, online)
+        }
+        v.text("id", p.node_id, id_st)
+        v.spacer("grow", .Fill, .Fixed { pt: 8.0 })
+        v.text("endpoint", format_peer_row(p), meta_st)
+    }
+}
+
+fn draw_peers(mut v: ui.View<Msg>, s: State) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(col_cyan()),
+        font: ui.Font.sized(10.0, ui.FACE_BOLD),
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(col_dim()),
+        font: ui.Font.sized(10.0, ui.FACE_MONO),
+    })
+    v.col("peers", ui.Box { w: .Fill, gap: 7.0, style: panel_st }) { mut v =>
+        v.text("peers_hdr", "PEERS // LIVE REGISTRY", hdr_st)
+        if s.peers.is_empty() {
+            let msg = if s.online { "NO PEERS DISCOVERED" } else { "LINK DOWN // NO PEER DATA" }
+            v.text("peers_empty", msg, empty_st)
+        } else {
+            for i in 0..s.peers.len() {
+                let .Some(p) = s.peers.get_view(i) else { continue }
+                draw_peer_row(mut v, p, i, s.frame, s.online)
+            }
+        }
+    }
+}
+
+fn draw_result(mut v: ui.View<Msg>, s: State) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border: .Some(col_border()),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(col_cyan()),
+        font: ui.Font.sized(10.0, ui.FACE_BOLD),
+    })
+    let out_st = v.style(ui.Style {
+        color: .Some(if s.task_out.starts_with("ERROR") { col_red() } else { col_green() }),
+        font: ui.Font.sized(10.0, ui.FACE_MONO),
+    })
+    v.col("result", ui.Box { w: .Fill, gap: 7.0, style: panel_st }) { mut v =>
+        v.text("result_hdr", "TASK OUTPUT // SHA256(hello swarm)", hdr_st)
+        if s.task_out.is_empty() {
+            v.text("task_out", "AWAITING RUN SHA256 TEST", out_st)
+        } else {
+            v.text("task_out", s.task_out, out_st)
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(col_bg()),
+        pad: ui.Insets.all(22.0),
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        draw_header(mut v)
+        draw_status(mut v, s)
+        draw_actions(mut v)
+        draw_peers(mut v, s)
+        draw_result(mut v, s)
+    }
+}
+
+pub fn main() -> u8 {
+    let cfg = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide {
+        ui.WindowHost,
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(cfg),
+        http.Call.FromClient,
+    } {
+        let base = resolve_node_url(std.sys.Env.var("GUI_NODE_URL"))
+        let mode = ui.SurfaceMode.Standard {}
+        let sh = ui.Window.open(WIN_W, WIN_H, WIN_TITLE, ui.tokens.Theme.Dark, mode)
+        if !sh.is_open() {
+            return 2u8
+        }
+        defer sh.close()
+        let w = ui.Scene.new<Msg>(WIN_W, WIN_H)
+        let state = State { base: base }
+        ui.dispatch_with(mut w, mut state, Msg.Tick, draw, on)
+        sh.run_with(mut w, mut state, 16u64, draw, on)
+        0u8
+    }
+}
+
+// ---------- Tests ----------
+
+test "resolve_node_url accepts http and https and trims trailing slashes" {
+    assert resolve_node_url(.None) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("   ")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("http://127.0.0.1:9090")) == "http://127.0.0.1:9090"
+    assert resolve_node_url(.Some("http://127.0.0.1:9090///")) == "http://127.0.0.1:9090"
+    assert resolve_node_url(.Some(" https://node.local/ ")) == "https://node.local"
+}
+
+test "resolve_node_url rejects bad schemes, bare schemes, and oversized input" {
+    assert resolve_node_url(.Some("ftp://x")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("127.0.0.1:8080")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("http://")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("http:///")) == DEFAULT_NODE_URL
+    assert resolve_node_url(.Some("https://")) == DEFAULT_NODE_URL
+    let b = std.bytes.Bytes.with_capacity(MAX_URL_LEN + 16u64)
+    b.push_str("http://")
+    for _i in 0..(MAX_URL_LEN + 4u64) {
+        b.push_byte(97u8)
+    }
+    let long = b.to_str() ?? ""
+    assert long.len() > MAX_URL_LEN
+    assert resolve_node_url(.Some(long)) == DEFAULT_NODE_URL
+}
+
+test "status text and detail cover online, empty peers, and errors" {
+    assert status_text(true) == "ONLINE"
+    assert status_text(false) == "OFFLINE"
+    assert status_detail(true, 0u64, "") == "0 PEERS LINKED"
+    assert status_detail(true, 1u64, "") == "1 PEER LINKED"
+    assert status_detail(true, 3u64, "") == "3 PEERS LINKED"
+    assert status_detail(false, 0u64, "") == "NODE UNREACHABLE"
+    assert status_detail(false, 0u64, "HTTP 500") == "NODE UNREACHABLE // HTTP 500"
+}
+
+test "parse_peers decodes a valid peer list in order" {
+    let parts: Vec<str> = [
+        "[{\"node_id\":\"node-a\",\"http_port\":8080,\"grpc_port\":9090,\"ip\":\"10.0.0.2\"},",
+        "{\"node_id\":\"node-b\",\"http_port\":8081,\"grpc_port\":9091,\"ip\":\"10.0.0.3\"}]",
+    ]
+    let body = std.text.join(parts, "")
+    let parsed = parse_peers(body)
+    assert parsed.is_ok()
+    let .Ok(peers) = parsed else { return }
+    assert peers.len() == 2u64
+    let .Some(a) = peers.get_view(0u64) else { return }
+    assert a.node_id == "node-a"
+    assert a.http_port == 8080u16
+    assert a.grpc_port == 9090u16
+    assert a.ip == "10.0.0.2"
+}
+
+test "parse_peers caps oversized lists at MAX_PEERS" {
+    let many: Vec<PeerRow> = Vec.with_capacity(MAX_PEERS + 4u64)
+    for i in 0..(MAX_PEERS + 4u64) {
+        let row = PeerRow {
+            node_id: "node-${i}",
+            http_port: 8080u16,
+            grpc_port: 9090u16,
+            ip: "10.0.0.2",
+        }
+        many.push(row)
+    }
+    let encoded = std.json.encode(many)
+    let parsed = parse_peers(encoded)
+    let .Ok(peers) = parsed else { assert false; return }
+    assert peers.len() == MAX_PEERS
+}
+
+test "parse_peers rejects invalid input" {
+    assert parse_peers("").is_err()
+    assert parse_peers("not json").is_err()
+    assert parse_peers("{}").is_err()
+    assert parse_peers("[{\"node_id\":\"x\"}]").is_err()
+    let bad_field = "[{\"node_id\":1,\"http_port\":1,\"grpc_port\":1,\"ip\":\"1.1.1.1\"}]"
+    assert parse_peers(bad_field).is_err()
+}
+
+test "peer formatting and endpoint" {
+    let p = PeerRow { node_id: "alpha", http_port: 8080u16, grpc_port: 9090u16, ip: "10.0.0.5" }
+    assert format_peer_row(p) == "alpha  10.0.0.5:8080  GRPC 9090"
+    assert peer_endpoint(p) == "http://10.0.0.5:8080/tasks"
+}
+
+test "task request encodes sha256 hello swarm and survives escaping" {
+    let body = encode_task_request("job-1")
+    let blank = TaskSend { task_id: "", kind: "", payload: "" }
+    let sent: TaskSend = std.json.decode<TaskSend>(body) ?? blank
+    assert sent.task_id == "job-1"
+    assert sent.kind == "sha256"
+    assert sent.payload == "hello swarm"
+    let tricky = encode_task_request("a\"b\\c\nd")
+    let blank2 = TaskSend { task_id: "", kind: "", payload: "" }
+    let round: TaskSend = std.json.decode<TaskSend>(tricky) ?? blank2
+    assert round.task_id == "a\"b\\c\nd"
+    assert task_id_for(1u64) == "gui-1"
+    assert task_id_for(0u64) == "gui-0"
+}
+
+test "parse_task_result decodes done and error replies and rejects bad input" {
+    let ok_body = "{\"task_id\":\"j\",\"status\":\"done\",\"output\":\"abc\",\"error\":\"\"}"
+    let ok = parse_task_result(ok_body)
+    let .Ok(ok_reply) = ok else { assert false; return }
+    assert ok_reply.status == "done"
+    assert ok_reply.output == "abc"
+    let bad_body = "{\"task_id\":\"j\",\"status\":\"error\",\"output\":\"\",\"error\":\"bad\"}"
+    let bad = parse_task_result(bad_body)
+    let .Ok(bad_reply) = bad else { assert false; return }
+    assert bad_reply.status == "error"
+    assert parse_task_result("").is_err()
+    assert parse_task_result("{").is_err()
+    assert parse_task_result("[]").is_err()
+}
+
+test "format_task_result covers done, error, empty fields, and unknown status" {
+    let done = TaskReply { task_id: "j", status: "done", output: "deadbeef", error: "" }
+    assert format_task_result(done) == "DONE // deadbeef"
+    let done_empty = TaskReply { task_id: "j", status: "done", output: "", error: "" }
+    assert format_task_result(done_empty) == "DONE // NO OUTPUT"
+    let failed = TaskReply { task_id: "j", status: "error", output: "", error: "bad kind" }
+    assert format_task_result(failed) == "ERROR // bad kind"
+    let failed_empty = TaskReply { task_id: "j", status: "error", output: "", error: "" }
+    assert format_task_result(failed_empty) == "ERROR // NO DETAIL"
+    let odd = TaskReply { task_id: "j", status: "queued", output: "x", error: "" }
+    assert format_task_result(odd) == "queued // x"
+}
+
+test "pulse_level and signal_bars stay bounded for huge frames" {
+    assert pulse_level(0u64) == 1.0
+    assert pulse_level(1u64) == 0.65
+    assert pulse_level(2u64) == 0.3
+    assert pulse_level(3u64) == 0.65
+    assert pulse_level(4u64) == 1.0
+    assert pulse_level(std.u64.MAX) >= 0.3
+    assert pulse_level(std.u64.MAX) <= 1.0
+    for f in [0u64, 1u64, 2u64, 3u64, std.u64.MAX] {
+        for i in 0..8u64 {
+            let offline_bars = signal_bars(f, i, false)
+            assert offline_bars == 0u64
+            let bars = signal_bars(f, i, true)
+            assert bars >= 1u64
+            assert bars <= SIGNAL_BARS
+        }
+    }
+}
+
+test "fetch_peers reports online peers from a stubbed 200 response" {
+    let body = "[{\"node_id\":\"a\",\"http_port\":8080,\"grpc_port\":9090,\"ip\":\"10.0.0.2\"}]"
+    let matcher = http.StubMatch.Prefix { prefix: "/peers" }
+    let route = http.StubRoute.text(http.Method.Get, matcher, 200u16, body)
+    let cfg = http.ClientStubConfig.empty().with_route(move route)
+    provide { http.Client.Stub(cfg) } {
+        let poll = fetch_peers("http://127.0.0.1:8080")
+        assert poll.online
+        assert poll.error.is_empty()
+        assert poll.peers.len() == 1u64
+        let .Some(p) = poll.peers.get_view(0u64) else { return }
+        assert p.node_id == "a"
+    }
+}
+
+test "fetch_peers goes offline on non-200, bad JSON, and request errors" {
+    let bad_status = http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 503u16, "down")
+    let cfg1 = http.ClientStubConfig.empty().with_route(move bad_status)
+    provide { http.Client.Stub(cfg1) } {
+        let poll = fetch_peers("http://127.0.0.1:8080")
+        assert !poll.online
+        assert poll.error == "HTTP 503"
+        assert poll.peers.is_empty()
+    }
+    let bad_body = http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 200u16, "not json")
+    let cfg2 = http.ClientStubConfig.empty().with_route(move bad_body)
+    provide { http.Client.Stub(cfg2) } {
+        let poll = fetch_peers("http://127.0.0.1:8080")
+        assert !poll.online
+        assert poll.error == "BAD PEERS JSON"
+        assert poll.peers.is_empty()
+    }
+    let any = http.StubMatch.Any
+    let err_route = http.StubRoute.err(http.Method.Get, any, http.RequestError.Insecure)
+    let cfg3 = http.ClientStubConfig.empty().with_route(move err_route)
+    provide { http.Client.Stub(cfg3) } {
+        let poll = fetch_peers("http://127.0.0.1:8080")
+        assert !poll.online
+        assert poll.error == "REQUEST FAILED"
+        assert poll.peers.is_empty()
+    }
+}
+
+test "run_task_on posts JSON and formats done, error, HTTP failure, and network failure" {
+    let peer = PeerRow { node_id: "alpha", http_port: 8080u16, grpc_port: 9090u16, ip: "10.0.0.5" }
+    let done_body = "{\"task_id\":\"j\",\"status\":\"done\",\"output\":\"abc123\",\"error\":\"\"}"
+    let ok_route = http.StubRoute.text(http.Method.Post, http.StubMatch.Any, 200u16, done_body)
+    let cfg1 = http.ClientStubConfig.empty().with_route(move ok_route)
+    provide { http.Client.Stub(cfg1) } {
+        assert run_task_on(peer, "gui-1") == "DONE // abc123"
+    }
+    let err_body = "{\"task_id\":\"j\",\"status\":\"error\",\"output\":\"\",\"error\":\"bad\"}"
+    let err_route = http.StubRoute.text(http.Method.Post, http.StubMatch.Any, 200u16, err_body)
+    let cfg2 = http.ClientStubConfig.empty().with_route(move err_route)
+    provide { http.Client.Stub(cfg2) } {
+        assert run_task_on(peer, "gui-1") == "ERROR // bad"
+    }
+    let down_route = http.StubRoute.text(http.Method.Post, http.StubMatch.Any, 500u16, "boom")
+    let cfg3 = http.ClientStubConfig.empty().with_route(move down_route)
+    provide { http.Client.Stub(cfg3) } {
+        assert run_task_on(peer, "gui-1") == "ERROR // HTTP 500 FROM alpha"
+    }
+    let down = http.RequestError.Connect { detail: "refused" }
+    let net_route = http.StubRoute.err(http.Method.Post, http.StubMatch.Any, down)
+    let cfg4 = http.ClientStubConfig.empty().with_route(move net_route)
+    provide { http.Client.Stub(cfg4) } {
+        assert run_task_on(peer, "gui-1") == "ERROR // POST TO alpha FAILED"
+    }
+}
