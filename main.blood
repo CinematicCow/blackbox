@@ -1,13 +1,38 @@
 namespace blackbox
 
-pub fn greet() -> str {
-    "hello from blackbox\n"
+pub const HTTP_PORT: u16 = 8080
+pub const GRPC_PORT: u16 = 9090
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+@derive(http.Api)
+pub service NodeHealth {
+    @http.get(path: "/health")
+    fn health() -> HealthResponse
 }
 
-test "greets" {
-    assert greet() == "hello from blackbox\n"
+pub layer NodeHealthLive: NodeHealth {
+    fn health() -> HealthResponse { HealthResponse { status: "ok" } }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        NodeHealthLive,
+        NodeHealth.App,
+    } {
+        std.sys.Stdio.eprintln("blackbox: http listening on 127.0.0.1:${HTTP_PORT}")
+        http.serve(HTTP_PORT)?
+    }
+}
+
+test "http health endpoint over loopback" {
+    provide { NodeHealthLive, NodeHealth.App, http.Call.Loopback } {
+        let client = NodeHealth.Client { base: "http://local" }
+        assert client.health()? == HealthResponse { status: "ok" }
+    }
 }
